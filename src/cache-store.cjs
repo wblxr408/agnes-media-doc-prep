@@ -4,6 +4,8 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024; // 20 MiB hard ceiling (A2AB-05)
+const DEFAULT_CACHE_MAX_ENTRIES = 256;
+const DEFAULT_CACHE_MAX_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MiB bounded disk quota
 
 function sha256Buffer(buf) {
   return createHash('sha256').update(buf).digest('hex');
@@ -34,14 +36,29 @@ function readBoundedFile(filePath, maxBytes = DEFAULT_MAX_BYTES) {
 }
 
 /**
- * Content-addressed SHA-256 deduplicating artifact cache.
+ * Bounded content-addressed SHA-256 deduplicating artifact cache with LRU/mtime eviction.
  * Team-wide parse-once semantics: identical source bytes + opKey return in O(1) without re-parsing.
  */
 class ContentAddressedCache {
-  constructor(cacheDir) {
+  constructor(cacheDir, {
+    maxEntries = DEFAULT_CACHE_MAX_ENTRIES,
+    maxTotalBytes = DEFAULT_CACHE_MAX_TOTAL_BYTES
+  } = {}) {
+    if (!Number.isInteger(maxEntries) || maxEntries <= 0) {
+      throw new Error('maxEntries 必须是正整数');
+    }
+    if (!Number.isInteger(maxTotalBytes) || maxTotalBytes <= 0) {
+      throw new Error('maxTotalBytes 必须是正整数');
+    }
     this.cacheDir = path.resolve(cacheDir);
+    this.maxEntries = maxEntries;
+    this.maxTotalBytes = maxTotalBytes;
     fs.mkdirSync(this.cacheDir, { recursive: true });
-    this.stats = { hits: 0, misses: 0 };
+    this._hits = 0;
+    this._misses = 0;
+    this._evictions = 0;
+    this._accessSeq = 0;
+    this._accessMap = new Map();
   }
 
   _keyPath(contentHash, opKey) {
@@ -49,19 +66,131 @@ class ContentAddressedCache {
     return path.join(this.cacheDir, `${digest}.json`);
   }
 
+  _listEntries() {
+    if (!fs.existsSync(this.cacheDir)) return [];
+    const names = fs.readdirSync(this.cacheDir);
+    const entries = [];
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      const file = path.join(this.cacheDir, name);
+      let st;
+      try {
+        st = fs.lstatSync(file);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') continue;
+        throw err;
+      }
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      entries.push({
+        file,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        seq: this._accessMap.get(file) ?? 0
+      });
+    }
+    return entries;
+  }
+
+  prune({ maxEntries = this.maxEntries, maxTotalBytes = this.maxTotalBytes } = {}) {
+    if (!Number.isInteger(maxEntries) || maxEntries < 0) {
+      throw new Error('maxEntries 必须是非负整数');
+    }
+    if (!Number.isInteger(maxTotalBytes) || maxTotalBytes < 0) {
+      throw new Error('maxTotalBytes 必须是非负整数');
+    }
+
+    const entries = this._listEntries();
+    // Evict least-recently-used / oldest-mtime entries first
+    entries.sort((a, b) => {
+      if (Math.abs(a.mtimeMs - b.mtimeMs) > 2) return a.mtimeMs - b.mtimeMs;
+      if (a.seq !== b.seq) return a.seq - b.seq;
+      if (a.mtimeMs !== b.mtimeMs) return a.mtimeMs - b.mtimeMs;
+      return a.file.localeCompare(b.file);
+    });
+
+    let count = entries.length;
+    let totalBytes = entries.reduce((sum, e) => sum + e.size, 0);
+    let evictedEntries = 0;
+    let evictedBytes = 0;
+
+    for (const entry of entries) {
+      if (count <= maxEntries && totalBytes <= maxTotalBytes) break;
+      try {
+        fs.unlinkSync(entry.file);
+      } catch (err) {
+        if (err && err.code !== 'ENOENT') throw err;
+      }
+      this._accessMap.delete(entry.file);
+      count--;
+      totalBytes -= entry.size;
+      evictedEntries++;
+      evictedBytes += entry.size;
+    }
+
+    this._evictions += evictedEntries;
+    return {
+      evictedEntries,
+      evictedBytes,
+      remainingEntries: count,
+      remainingBytes: totalBytes
+    };
+  }
+
+  stats() {
+    const entries = this._listEntries();
+    const totalBytes = entries.reduce((sum, e) => sum + e.size, 0);
+    return {
+      hits: this._hits,
+      misses: this._misses,
+      evictions: this._evictions,
+      entries: entries.length,
+      totalBytes,
+      maxEntries: this.maxEntries,
+      maxTotalBytes: this.maxTotalBytes,
+      cacheDir: this.cacheDir
+    };
+  }
+
   getOrCompute(rawBufferOrStr, opKey, computeFn) {
     const buf = Buffer.isBuffer(rawBufferOrStr) ? rawBufferOrStr : Buffer.from(String(rawBufferOrStr), 'utf8');
     const contentHash = sha256Buffer(buf);
     const file = this._keyPath(contentHash, opKey);
     if (fs.existsSync(file)) {
-      this.stats.hits++;
-      return { cached: true, contentHash, value: JSON.parse(fs.readFileSync(file, 'utf8')) };
+      try {
+        const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const now = new Date();
+        try {
+          fs.utimesSync(file, now, now);
+        } catch (_) {
+          // Best-effort LRU mtime update
+        }
+        this._accessMap.set(file, ++this._accessSeq);
+        this._hits++;
+        return { cached: true, contentHash, value };
+      } catch (_) {
+        // Corrupt cache entry: treat as miss and overwrite
+      }
     }
-    this.stats.misses++;
+
+    this._misses++;
     const value = computeFn(buf, contentHash);
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8');
-    fs.renameSync(tmp, file);
+    const serialized = JSON.stringify(value, null, 2);
+    const serializedBytes = Buffer.byteLength(serialized, 'utf8');
+
+    if (serializedBytes <= this.maxTotalBytes) {
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+      const tmp = `${file}.${process.pid}.${Date.now()}.${++this._accessSeq}.tmp`;
+      try {
+        fs.writeFileSync(tmp, serialized, 'utf8');
+        fs.renameSync(tmp, file);
+        this._accessMap.set(file, ++this._accessSeq);
+      } catch (err) {
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        throw err;
+      }
+    }
+
+    this.prune();
     return { cached: false, contentHash, value };
   }
 }

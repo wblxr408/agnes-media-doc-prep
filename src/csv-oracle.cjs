@@ -1,45 +1,190 @@
 'use strict';
 
+function csvError(message, row, col) {
+  const err = new Error(`${message} (row ${row}, col ${col})`);
+  err.row = row;
+  err.col = col;
+  return err;
+}
+
 /**
- * RFC-4180 compliant CSV/TSV parser supporting quoted fields, escaped quotes, BOM, and CRLF.
+ * RFC-4180 compliant quote-aware CSV/TSV parser supporting multiline quoted fields,
+ * escaped quotes, BOM, CRLF/LF preservation inside quotes, empty records vs blank lines,
+ * and strict syntax error reporting with 1-based row/col.
  */
 function parseCsv(text, delimiter = ',') {
-  const src = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (typeof delimiter !== 'string' || delimiter.length !== 1 || delimiter === '"' || delimiter === '\r' || delimiter === '\n') {
+    throw new Error('无效 CSV 分隔符：必须是单个非引号/非换行字符');
+  }
+
+  let src = Buffer.isBuffer(text) ? text.toString('utf8') : String(text || '');
+  if (src.startsWith('\uFEFF')) src = src.slice(1);
+  if (src.length === 0) return { headers: [], records: [] };
+
+  const START = 0;
+  const UNQUOTED = 1;
+  const QUOTED = 2;
+  const AFTER_QUOTE = 3;
+
   const rows = [];
-  let row = [];
+  let currentRow = [];
   let field = '';
-  let inQuotes = false;
+  let state = START;
+  let row = 1;
+  let col = 1;
+  let quoteStartRow = 1;
+  let quoteStartCol = 1;
+
+  const flushRow = () => {
+    const isBlankLine =
+      currentRow.length === 1 &&
+      !currentRow[0].quoted &&
+      currentRow[0].value.trim() === '';
+    if (!isBlankLine && currentRow.length > 0) {
+      rows.push(currentRow);
+    }
+    currentRow = [];
+  };
 
   for (let i = 0; i < src.length; i++) {
     const ch = src[i];
-    if (inQuotes) {
+
+    if (state === START) {
       if (ch === '"') {
-        if (src[i + 1] === '"') { field += '"'; i++; }
-        else inQuotes = false;
+        quoteStartRow = row;
+        quoteStartCol = col;
+        state = QUOTED;
+        col++;
+      } else if (ch === delimiter) {
+        currentRow.push({ value: '', quoted: false });
+        col++;
+      } else if (ch === '\r') {
+        if (src[i + 1] === '\n') i++;
+        currentRow.push({ value: '', quoted: false });
+        flushRow();
+        row++;
+        col = 1;
+      } else if (ch === '\n') {
+        currentRow.push({ value: '', quoted: false });
+        flushRow();
+        row++;
+        col = 1;
+      } else {
+        field = ch;
+        state = UNQUOTED;
+        col++;
+      }
+    } else if (state === UNQUOTED) {
+      if (ch === delimiter) {
+        currentRow.push({ value: field, quoted: false });
+        field = '';
+        state = START;
+        col++;
+      } else if (ch === '\r') {
+        if (src[i + 1] === '\n') i++;
+        currentRow.push({ value: field, quoted: false });
+        field = '';
+        flushRow();
+        state = START;
+        row++;
+        col = 1;
+      } else if (ch === '\n') {
+        currentRow.push({ value: field, quoted: false });
+        field = '';
+        flushRow();
+        state = START;
+        row++;
+        col = 1;
+      } else if (ch === '"') {
+        throw csvError('Malformed CSV: unexpected quote inside unquoted field', row, col);
       } else {
         field += ch;
+        col++;
       }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === delimiter) {
-      row.push(field);
-      field = '';
-    } else if (ch === '\n') {
-      row.push(field);
-      if (row.some((c) => c.trim() !== '')) rows.push(row);
-      row = [];
-      field = '';
-    } else {
-      field += ch;
+    } else if (state === QUOTED) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          field += '"';
+          i++;
+          col += 2;
+        } else {
+          state = AFTER_QUOTE;
+          col++;
+        }
+      } else if (ch === '\r') {
+        if (src[i + 1] === '\n') {
+          field += '\r\n';
+          i++;
+        } else {
+          field += '\r';
+        }
+        row++;
+        col = 1;
+      } else if (ch === '\n') {
+        field += '\n';
+        row++;
+        col = 1;
+      } else {
+        field += ch;
+        col++;
+      }
+    } else if (state === AFTER_QUOTE) {
+      if (ch === delimiter) {
+        currentRow.push({ value: field, quoted: true });
+        field = '';
+        state = START;
+        col++;
+      } else if (ch === '\r') {
+        if (src[i + 1] === '\n') i++;
+        currentRow.push({ value: field, quoted: true });
+        field = '';
+        flushRow();
+        state = START;
+        row++;
+        col = 1;
+      } else if (ch === '\n') {
+        currentRow.push({ value: field, quoted: true });
+        field = '';
+        flushRow();
+        state = START;
+        row++;
+        col = 1;
+      } else {
+        throw csvError(
+          `Malformed CSV: unexpected character ${JSON.stringify(ch)} after closing quote`,
+          row,
+          col
+        );
+      }
     }
   }
-  if (field.length > 0 || row.length > 0) {
-    row.push(field);
-    if (row.some((c) => c.trim() !== '')) rows.push(row);
+
+  if (state === QUOTED) {
+    throw csvError('Malformed CSV: unterminated quoted field', quoteStartRow, quoteStartCol);
   }
+  if (state === AFTER_QUOTE) {
+    currentRow.push({ value: field, quoted: true });
+    flushRow();
+  } else if (state === UNQUOTED) {
+    currentRow.push({ value: field, quoted: false });
+    flushRow();
+  } else if (state === START && currentRow.length > 0) {
+    currentRow.push({ value: '', quoted: false });
+    flushRow();
+  }
+
   if (!rows.length) return { headers: [], records: [] };
-  const headers = rows[0].map((h) => h.trim());
-  const records = rows.slice(1).map((cols) => Object.fromEntries(headers.map((h, idx) => [h, (cols[idx] ?? '').trim()])));
+
+  const headers = rows[0].map((cell) => (cell.quoted ? cell.value : cell.value.trim()));
+  const records = rows.slice(1).map((cols) =>
+    Object.fromEntries(
+      headers.map((h, idx) => {
+        const cell = cols[idx];
+        const val = cell ? (cell.quoted ? cell.value : cell.value.trim()) : '';
+        return [h, val];
+      })
+    )
+  );
   return { headers, records };
 }
 
@@ -72,18 +217,41 @@ function analyzeBenchmarkCsv(csvText, {
     auditWarnings: []
   };
 
+  const hasPassCol = Boolean(passCol && headers.includes(passCol));
+  const passSet = hasPassCol ? new Set(passValues.map((x) => String(x).trim().toLowerCase())) : null;
+  const rowPassFlags = records.map((r) =>
+    hasPassCol ? passSet.has(String(r[passCol] ?? '').trim().toLowerCase()) : true
+  );
+
   if (metricCol && headers.includes(metricCol)) {
     const nums = [];
+    let failedCount = 0;
+    let invalidNumericCount = 0;
     let missingOrFailed = 0;
-    for (const r of records) {
-      const v = Number(r[metricCol]);
-      if (r[metricCol] !== '' && Number.isFinite(v)) nums.push(v);
-      else missingOrFailed++;
+
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      const isPass = rowPassFlags[i];
+      const rawMetric = String(r[metricCol] ?? '').trim();
+      const v = rawMetric !== '' ? Number(rawMetric) : NaN;
+      const isValidNum = rawMetric !== '' && Number.isFinite(v);
+
+      if (!isPass) failedCount++;
+      if (!isValidNum) invalidNumericCount++;
+
+      if (isPass && isValidNum) {
+        nums.push(v);
+      } else {
+        missingOrFailed++;
+      }
     }
+
     const sorted = [...nums].sort((a, b) => a - b);
     const sum = nums.reduce((a, b) => a + b, 0);
     result.numeric = {
       validCount: nums.length,
+      failedCount,
+      invalidNumericCount,
       missingOrFailedCount: missingOrFailed,
       meanOverValid: nums.length ? Number((sum / nums.length).toFixed(4)) : null,
       meanIncludingFailuresAsZero: totalRows ? Number((sum / totalRows).toFixed(4)) : null,
@@ -93,40 +261,48 @@ function analyzeBenchmarkCsv(csvText, {
       max: sorted[sorted.length - 1] ?? null
     };
     if (missingOrFailed > 0) {
-      result.auditWarnings.push(`列 ${metricCol} 存在 ${missingOrFailed}/${totalRows} 行缺失或失败；严禁静默剔除分母直接汇报均值。`);
+      const parts = [];
+      if (failedCount > 0) parts.push(`失败 ${failedCount} 行`);
+      if (invalidNumericCount > 0) parts.push(`数值缺失/无效 ${invalidNumericCount} 行`);
+      const breakdown = parts.length ? `（${parts.join('，')}）` : '';
+      result.auditWarnings.push(
+        `列 ${metricCol} 存在 ${missingOrFailed}/${totalRows} 行缺失或失败${breakdown}；严禁静默剔除分母直接汇报均值。`
+      );
     }
   }
 
-  if (passCol && headers.includes(passCol)) {
-    const passSet = new Set(passValues.map((x) => String(x).toLowerCase()));
+  if (hasPassCol) {
     let passed = 0;
     let failed = 0;
-    for (const r of records) {
-      if (passSet.has(String(r[passCol]).toLowerCase())) passed++;
+    for (const isPass of rowPassFlags) {
+      if (isPass) passed++;
       else failed++;
     }
+    const ratePct = totalRows ? Number(((passed / totalRows) * 100).toFixed(2)) : 0;
     result.passRate = {
       passed,
       failed,
       denominator: totalRows,
-      ratePct: totalRows ? Number(((passed / totalRows) * 100).toFixed(2)) : 0,
+      ratePct,
       exactFraction: `${passed}/${totalRows}`
     };
 
     if (baselineCol && headers.includes(baselineCol)) {
       let basePassed = 0;
       for (const r of records) {
-        if (passSet.has(String(r[baselineCol]).toLowerCase())) basePassed++;
+        if (passSet.has(String(r[baselineCol] ?? '').trim().toLowerCase())) basePassed++;
       }
       const basePct = totalRows ? Number(((basePassed / totalRows) * 100).toFixed(2)) : 0;
-      const ppDelta = Number((result.passRate.ratePct - basePct).toFixed(2));
-      const relDelta = basePct > 0 ? Number((((result.passRate.ratePct - basePct) / basePct) * 100).toFixed(2)) : null;
+      const ppDelta = totalRows ? Number((((passed - basePassed) / totalRows) * 100).toFixed(2)) || 0 : 0;
+      const relDelta = basePassed > 0
+        ? Number((((passed - basePassed) / basePassed) * 100).toFixed(2)) || 0
+        : null;
       result.comparisonVsBaseline = {
         baselineFraction: `${basePassed}/${totalRows}`,
         baselinePct: basePct,
         percentagePointDelta: ppDelta,
         relativeDeltaPct: relDelta,
-        safeStatement: `同组 ${totalRows} 题下，通过率从 ${basePassed}/${totalRows}（${basePct}%）变化为 ${passed}/${totalRows}（${result.passRate.ratePct}%），相差 ${ppDelta} 个百分点。`
+        safeStatement: `同组 ${totalRows} 题下，通过率从 ${basePassed}/${totalRows}（${basePct}%）变化为 ${passed}/${totalRows}（${ratePct}%），相差 ${ppDelta} 个百分点。`
       };
     }
   }
