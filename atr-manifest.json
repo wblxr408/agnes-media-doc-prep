@@ -1,0 +1,11 @@
+{
+  "atr_manifest_version": "1.0",
+  "package": "agnes-media-doc-prep",
+  "version": "1.0.0",
+  "tools": [
+    { "name": "prep.index_doc", "entrypoint": "bin/agnes-prep.cjs", "args": ["index-doc", "<file>"], "deterministic": true, "token_cost": 0 },
+    { "name": "prep.slice_doc", "entrypoint": "bin/agnes-prep.cjs", "args": ["slice-doc", "<file>", "<sectionId>", "<maxTokens>"], "deterministic": true, "token_cost": 0 },
+    { "name": "prep.audit_csv", "entrypoint": "bin/agnes-prep.cjs", "args": ["audit-csv", "<file>", "<metricCol>"], "deterministic": true, "token_cost": 0 },
+    { "name": "prep.plan_video", "entrypoint": "bin/agnes-prep.cjs", "args": ["plan-video", "<durationSec>", "<maxFrames>"], "deterministic": true, "token_cost": 0 }
+  ]
+}

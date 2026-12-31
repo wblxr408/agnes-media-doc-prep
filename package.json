@@ -1,0 +1,17 @@
+{
+  "name": "agnes-media-doc-prep",
+  "version": "1.0.0",
+  "description": "Zero-token content-addressed document progressive indexer, deterministic CSV arithmetic oracle, and vision/video sampling budgeter (ATR/ContextRail compatible)",
+  "main": "src/index.cjs",
+  "bin": {
+    "agnes-prep": "bin/agnes-prep.cjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "bench": "node tests/benchmark.cjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}
