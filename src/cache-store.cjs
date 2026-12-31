@@ -16,21 +16,96 @@ function sha256Buffer(buf) {
   return createHash('sha256').update(buf).digest('hex');
 }
 
+function isEscapingRelative(rel) {
+  return rel === '..' || rel.startsWith('..' + path.sep) || rel.startsWith('../') || path.isAbsolute(rel);
+}
+
+function listPathPrefixes(absPath) {
+  const prefixes = [];
+  let cur = absPath;
+  while (true) {
+    prefixes.push(cur);
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  prefixes.reverse();
+  return prefixes;
+}
+
 /**
- * A2AB-16: Prevent path traversal & symlink escape outside allowed root directory.
+ * A2AB-16: Prevent path traversal & interior symlink escape outside allowed root directory,
+ * while permitting OS-level root aliases above rootDir (e.g., macOS /var -> /private/var
+ * or Windows directory junctions).
  */
 function safeResolveWithin(rootDir, targetPath) {
-  const root = fs.realpathSync(path.resolve(rootDir));
-  const resolved = path.resolve(root, targetPath);
-  const rel = path.relative(root, resolved);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  const rawRoot = path.resolve(rootDir);
+  const realRoot = fs.realpathSync(rawRoot);
+  let candidate = null;
+
+  if (path.isAbsolute(targetPath)) {
+    const absTarget = path.resolve(targetPath);
+    if (!isEscapingRelative(path.relative(realRoot, absTarget))) {
+      candidate = absTarget;
+    } else {
+      const relFromRaw = path.relative(rawRoot, absTarget);
+      if (!isEscapingRelative(relFromRaw)) {
+        candidate = path.resolve(realRoot, relFromRaw);
+      } else {
+        // Remap external root/ancestor alias (e.g., macOS /var -> /private/var when rootDir is realRoot)
+        // strictly at or above realRoot, stopping at the shallowest match so interior symlinks are never bypassed.
+        for (const anc of listPathPrefixes(absTarget)) {
+          let realAnc;
+          try {
+            realAnc = fs.realpathSync(anc);
+          } catch (err) {
+            if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) break;
+            continue;
+          }
+          if (isEscapingRelative(path.relative(realAnc, realRoot))) continue;
+          const tail = path.relative(anc, absTarget);
+          const remapped = path.resolve(realAnc, tail);
+          if (!isEscapingRelative(path.relative(realRoot, remapped))) {
+            candidate = remapped;
+            break;
+          }
+        }
+      }
+    }
+    if (candidate === null) {
+      throw new Error(`路径越界拦截: ${targetPath}`);
+    }
+  } else {
+    candidate = path.resolve(realRoot, targetPath);
+    if (isEscapingRelative(path.relative(realRoot, candidate))) {
+      throw new Error(`路径越界拦截: ${targetPath}`);
+    }
+  }
+
+  // A2AB-16 Strict Interior Symlink Guard: check EVERY existing path segment strictly inside realRoot.
+  const relInside = path.relative(realRoot, candidate);
+  if (isEscapingRelative(relInside)) {
     throw new Error(`路径越界拦截: ${targetPath}`);
   }
-  if (fs.existsSync(resolved)) {
-    const st = fs.lstatSync(resolved);
-    if (st.isSymbolicLink()) throw new Error(`禁止访问符号链接: ${targetPath}`);
+  if (relInside !== '') {
+    const segments = relInside.split(path.sep).filter(Boolean);
+    let cur = realRoot;
+    for (const seg of segments) {
+      cur = path.join(cur, seg);
+      let st;
+      try {
+        st = fs.lstatSync(cur);
+      } catch (err) {
+        if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) break;
+        throw err;
+      }
+      if (st.isSymbolicLink()) {
+        throw new Error(`禁止访问符号链接: ${targetPath}`);
+      }
+    }
   }
-  return resolved;
+
+  return candidate;
 }
 
 function readBoundedFile(filePath, maxBytes = DEFAULT_MAX_BYTES) {

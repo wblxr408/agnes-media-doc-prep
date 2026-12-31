@@ -3,9 +3,61 @@
   "package": "agnes-media-doc-prep",
   "version": "1.0.0",
   "tools": [
-    { "name": "prep.index_doc", "entrypoint": "bin/agnes-prep.cjs", "args": ["index-doc", "<file>"], "deterministic": true, "token_cost": 0 },
-    { "name": "prep.slice_doc", "entrypoint": "bin/agnes-prep.cjs", "args": ["slice-doc", "<file>", "<sectionId>", "<maxTokens>"], "deterministic": true, "token_cost": 0 },
-    { "name": "prep.audit_csv", "entrypoint": "bin/agnes-prep.cjs", "args": ["audit-csv", "<file>", "<metricCol>"], "deterministic": true, "token_cost": 0 },
-    { "name": "prep.plan_video", "entrypoint": "bin/agnes-prep.cjs", "args": ["plan-video", "<durationSec>", "<maxFrames>"], "deterministic": true, "token_cost": 0 }
+    {
+      "name": "prep.index",
+      "description": "Build a progressive-disclosure TOC manifest with exact UTF-8 byte offsets and per-section content density profiles",
+      "entrypoint": "bin/agnes-prep.cjs",
+      "args": ["index", "<file|->", "--model-profile", "<profile>", "--json"],
+      "deterministic": true,
+      "token_cost": 0
+    },
+    {
+      "name": "prep.slice",
+      "description": "Intent- and density-adaptive document slicing under strict token or USD budget caps",
+      "entrypoint": "bin/agnes-prep.cjs",
+      "args": ["slice", "<file|->", "--query", "<query>", "--max-tokens", "<n>", "--max-cost-usd", "<usd>", "--model-profile", "<profile>", "--json"],
+      "deterministic": true,
+      "token_cost": 0
+    },
+    {
+      "name": "prep.csv",
+      "description": "RFC-4180 deterministic CSV/TSV arithmetic oracle with pass-rate fractions, failed-row auditing, and baseline deltas",
+      "entrypoint": "bin/agnes-prep.cjs",
+      "args": ["csv", "<file|->", "--metric", "<col>", "--pass", "<col>", "--baseline", "<col>", "--json"],
+      "deterministic": true,
+      "token_cost": 0
+    },
+    {
+      "name": "prep.inspect_image",
+      "description": "Bounded 64 KiB binary image header parser (PNG/JPEG/WebP/GIF) and model-family vision token/USD estimator",
+      "entrypoint": "bin/agnes-prep.cjs",
+      "args": ["inspect-image", "<file>", "--model-profile", "<profile>", "--json"],
+      "deterministic": true,
+      "token_cost": 0
+    },
+    {
+      "name": "prep.video_plan",
+      "description": "Budget-capped adaptive video keyframe planner with bounded FFmpeg scale box and shell-free argv output",
+      "entrypoint": "bin/agnes-prep.cjs",
+      "args": ["video-plan", "--duration", "<sec>", "--max-frames", "<n>", "--max-vision-tokens", "<n>", "--max-cost-usd", "<usd>", "--model-profile", "<profile>", "--json"],
+      "deterministic": true,
+      "token_cost": 0
+    },
+    {
+      "name": "prep.profiles",
+      "description": "List built-in tokenizer, vision-pricing, and USD cost profiles",
+      "entrypoint": "bin/agnes-prep.cjs",
+      "args": ["profiles", "--json"],
+      "deterministic": true,
+      "token_cost": 0
+    },
+    {
+      "name": "prep.doctor",
+      "description": "Inspect Node.js runtime, bounded cache utilization, FFmpeg availability, and loaded model profiles",
+      "entrypoint": "bin/agnes-prep.cjs",
+      "args": ["doctor", "--cache-dir", "<dir>", "--json"],
+      "deterministic": true,
+      "token_cost": 0
+    }
   ]
 }

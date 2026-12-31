@@ -30,6 +30,10 @@ const {
   estimateImageVisionCost,
   planVideoKeyframes
 } = require('./media-budgeter.cjs');
+const {
+  extractVideoKeyframes,
+  extractPdfText
+} = require('./adapters.cjs');
 
 module.exports = {
   sha256Buffer,
@@ -59,5 +63,7 @@ module.exports = {
   inspectImageBuffer,
   inspectImageFileHeader,
   estimateImageVisionCost,
-  planVideoKeyframes
+  planVideoKeyframes,
+  extractVideoKeyframes,
+  extractPdfText
 };

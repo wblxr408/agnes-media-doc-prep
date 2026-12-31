@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} / Node ${{ matrix.node-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Verify bin/agnes-prep.cjs LF shebang
+        run: >-
+          node -e "const fs=require('node:fs');
+          const buf=fs.readFileSync('bin/agnes-prep.cjs');
+          if (buf.includes(0x0d)) throw new Error('CRLF detected in bin/agnes-prep.cjs');
+          if (!buf.subarray(0, 20).equals(Buffer.from('#!/usr/bin/env node\n'))) throw new Error('Invalid LF shebang in bin/agnes-prep.cjs');
+          console.log('LF shebang verified');"
+
+      - name: Run unit test suite
+        run: npm test
+
+      - name: Run benchmark
+        run: npm run bench
+
+      - name: Verify CLI --help via node
+        run: node bin/agnes-prep.cjs --help
+
+      - name: Verify direct POSIX CLI executable invocation
+        if: runner.os != 'Windows'
+        run: ./bin/agnes-prep.cjs --help

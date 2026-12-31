@@ -6,8 +6,15 @@
   "bin": {
     "agnes-prep": "bin/agnes-prep.cjs"
   },
+  "files": [
+    "bin/",
+    "src/",
+    "atr-manifest.json",
+    "README.md",
+    "ARCHITECTURE.md"
+  ],
   "scripts": {
-    "test": "node --test tests/*.test.cjs",
+    "test": "node --test",
     "bench": "node tests/benchmark.cjs"
   },
   "engines": {
