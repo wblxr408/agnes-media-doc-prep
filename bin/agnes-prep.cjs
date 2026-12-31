@@ -482,11 +482,15 @@ function cmdCsv(argv) {
     );
   }
   if (result.passRate) {
-    console.log(`\nPass Rate: ${result.passRate.exactFraction} (${result.passRate.ratePct}%)`);
+    const pctStr = result.passRate.ratePct != null ? `${result.passRate.ratePct}%` : 'N/A';
+    console.log(`\nPass Rate: ${result.passRate.exactFraction} (${pctStr})`);
   }
   if (result.comparisonVsBaseline) {
     const c = result.comparisonVsBaseline;
-    console.log(`Baseline: ${c.baselineFraction} (${c.baselinePct}%) | Delta: ${c.percentagePointDelta} pp (rel: ${c.relativeDeltaPct ?? 'N/A'}%)`);
+    const basePctStr = c.baselinePct != null ? `${c.baselinePct}%` : 'N/A';
+    const ppDeltaStr = c.percentagePointDelta != null ? `${c.percentagePointDelta} pp` : 'N/A';
+    const relDeltaStr = c.relativeDeltaPct != null ? `${c.relativeDeltaPct}%` : 'N/A';
+    console.log(`Baseline: ${c.baselineFraction} (${basePctStr}) | Delta: ${ppDeltaStr} (rel: ${relDeltaStr})`);
     console.log(`Summary: ${c.safeStatement}`);
   }
   if (result.auditWarnings.length > 0) {

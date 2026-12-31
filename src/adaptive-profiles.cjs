@@ -56,27 +56,77 @@ function isCodeSymbolCodePoint(cp) {
   );
 }
 
+const ASCII_CHAR_CLASS = new Uint8Array(128);
+for (let cp = 0; cp < 128; cp++) {
+  if (cp >= 0x30 && cp <= 0x39) {
+    ASCII_CHAR_CLASS[cp] = 1;
+  } else if (cp === 0x7c) {
+    ASCII_CHAR_CLASS[cp] = 3;
+  } else if (isCodeSymbolCodePoint(cp)) {
+    ASCII_CHAR_CLASS[cp] = 2;
+  }
+}
+
 /**
- * Single-pass O(N) character class counter (UTF-16 surrogate-pair safe).
+ * Single-pass O(N) character class scanner (UTF-16 surrogate-pair safe) that also tracks
+ * whether an ASCII pipe ('|') occurred in the scanned range without an extra indexOf pass.
  */
-function countCharClasses(text, target = null, start = 0, end = undefined) {
+function scanCharClassesWithPipe(text, target = null, start = 0, end = undefined) {
   const s = String(text || '');
   const counts = target || { cjk: 0, latin: 0, code: 0, digit: 0 };
   const lo = Math.max(0, start | 0);
   const hi = end === undefined ? s.length : Math.min(s.length, end | 0);
+  let cjk = counts.cjk;
+  let latin = counts.latin;
+  let code = counts.code;
+  let digit = counts.digit;
+  let hasPipe = false;
+
   for (let i = lo; i < hi; ) {
-    const cp = s.codePointAt(i);
-    if (isCjkCodePoint(cp)) {
-      counts.cjk++;
-    } else if (cp >= 0x30 && cp <= 0x39) {
-      counts.digit++;
-    } else if (isCodeSymbolCodePoint(cp)) {
-      counts.code++;
+    const ch = s.charCodeAt(i);
+    if (ch < 0x80) {
+      const cls = ASCII_CHAR_CLASS[ch];
+      if (cls === 0) {
+        latin++;
+      } else if (cls === 1) {
+        digit++;
+      } else {
+        code++;
+        if (cls === 3) hasPipe = true;
+      }
+      i++;
     } else {
-      counts.latin++;
+      let cp = ch;
+      let step = 1;
+      if (ch >= 0xd800 && ch <= 0xdbff && i + 1 < hi) {
+        const low = s.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          cp = ((ch - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
+          step = 2;
+        }
+      }
+      if (isCjkCodePoint(cp)) {
+        cjk++;
+      } else {
+        latin++;
+      }
+      i += step;
     }
-    i += cp > 0xffff ? 2 : 1;
   }
+
+  counts.cjk = cjk;
+  counts.latin = latin;
+  counts.code = code;
+  counts.digit = digit;
+  return hasPipe;
+}
+
+/**
+ * Single-pass O(N) character class counter (UTF-16 surrogate-pair safe).
+ */
+function countCharClasses(text, target = null, start = 0, end = undefined) {
+  const counts = target || { cjk: 0, latin: 0, code: 0, digit: 0 };
+  scanCharClassesWithPipe(text, counts, start, end);
   return counts;
 }
 
@@ -541,7 +591,7 @@ class TokenizerCalibrator {
     validateFinitePositive(actualTokens, 'actualTokens');
 
     if (this.autoPersist && this.statePath) {
-      return this._withLock(this.statePath, () => {
+      return this._withLock(this.statePath, (lockCtx) => {
         if (fs.existsSync(this.statePath)) {
           this._loadUnlocked(this.statePath);
         }
@@ -550,7 +600,7 @@ class TokenizerCalibrator {
           actualTokens,
           calibrated
         });
-        this._saveUnlocked(this.statePath);
+        this._saveUnlocked(this.statePath, lockCtx);
         return update;
       });
     }
@@ -598,7 +648,7 @@ class TokenizerCalibrator {
 
   reset(profileName = null) {
     if (this.autoPersist && this.statePath) {
-      this._withLock(this.statePath, () => {
+      this._withLock(this.statePath, (lockCtx) => {
         if (profileName != null && fs.existsSync(this.statePath)) {
           this._loadUnlocked(this.statePath);
         }
@@ -607,7 +657,7 @@ class TokenizerCalibrator {
         } else {
           this._profiles.delete(String(profileName).trim());
         }
-        this._saveUnlocked(this.statePath);
+        this._saveUnlocked(this.statePath, lockCtx);
       });
       return;
     }
@@ -628,6 +678,195 @@ class TokenizerCalibrator {
       maxHistory: this.maxHistory,
       profiles: this.getStats()
     };
+  }
+
+  _readLockSnapshot(lockPath) {
+    let st;
+    try {
+      st = fs.lstatSync(lockPath);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return { exists: false, stat: null, readOk: false, raw: null, token: null };
+      }
+      throw err;
+    }
+    if (!st.isFile() || st.isSymbolicLink()) {
+      return { exists: true, stat: st, readOk: false, raw: null, token: null };
+    }
+    let raw = null;
+    let token = null;
+    try {
+      raw = fs.readFileSync(lockPath, 'utf8');
+    } catch (_) {
+      return { exists: true, stat: st, readOk: false, raw: null, token: null };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.token === 'string' && parsed.token.length > 0) {
+        token = parsed.token;
+      }
+    } catch (_) {
+      // Partial or corrupted lock payload left by a crashed process
+    }
+    return { exists: true, stat: st, readOk: true, raw, token };
+  }
+
+  _releaseOwnedLockFile(filePath, expectedToken) {
+    let ownsLock = false;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (parsed && parsed.token === expectedToken) {
+          ownsLock = true;
+        }
+        break;
+      } catch (readErr) {
+        if (readErr && readErr.code === 'ENOENT') return;
+        if (
+          readErr &&
+          (readErr.code === 'EPERM' || readErr.code === 'EACCES' || readErr.code === 'EBUSY') &&
+          attempt < 3
+        ) {
+          sleepSync(5);
+          continue;
+        }
+        break;
+      }
+    }
+    if (!ownsLock) return;
+    for (let r = 0; r < 4; r++) {
+      try {
+        fs.unlinkSync(filePath);
+        break;
+      } catch (unlinkErr) {
+        if (unlinkErr && unlinkErr.code === 'ENOENT') break;
+        if (r < 3) sleepSync(5);
+      }
+    }
+  }
+
+  _assertLockOwnership(lockCtx) {
+    if (!lockCtx || !lockCtx.lockPath || !lockCtx.lockToken) return;
+    let raw = null;
+    let readErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        raw = fs.readFileSync(lockCtx.lockPath, 'utf8');
+        readErr = null;
+        break;
+      } catch (err) {
+        readErr = err;
+        if (err && (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY') && attempt < 3) {
+          sleepSync(5);
+          continue;
+        }
+        break;
+      }
+    }
+    if (readErr) {
+      const err = new Error(
+        `CALIBRATOR_LOCK_LOST: 校准器锁所有权校验失败 (${lockCtx.lockPath})：锁已丢失或不可读 (${readErr.code || readErr.message})`
+      );
+      err.code = 'CALIBRATOR_LOCK_LOST';
+      err.lockPath = lockCtx.lockPath;
+      err.expectedToken = lockCtx.lockToken;
+      throw err;
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (_) {
+      parsed = null;
+    }
+    if (!parsed || parsed.token !== lockCtx.lockToken) {
+      const err = new Error(
+        `CALIBRATOR_LOCK_LOST: 校准器锁所有权校验失败 (${lockCtx.lockPath})：锁已被其他持有者接管`
+      );
+      err.code = 'CALIBRATOR_LOCK_LOST';
+      err.lockPath = lockCtx.lockPath;
+      err.expectedToken = lockCtx.lockToken;
+      err.actualToken = parsed && typeof parsed.token === 'string' ? parsed.token : null;
+      throw err;
+    }
+  }
+
+  _tryReclaimStaleLock(lockPath, inspected) {
+    if (!inspected || !inspected.exists || !inspected.readOk || !inspected.stat) {
+      return false;
+    }
+    const reclaimPath = `${lockPath}.reclaim`;
+    const reclaimToken = `${process.pid}-${Date.now()}-${++this._seq}-${Math.random().toString(36).slice(2, 10)}`;
+    let acquiredReclaim = false;
+
+    try {
+      const rfd = fs.openSync(reclaimPath, 'wx');
+      try {
+        fs.writeSync(rfd, JSON.stringify({ pid: process.pid, token: reclaimToken, createdAt: Date.now() }));
+      } finally {
+        fs.closeSync(rfd);
+      }
+      acquiredReclaim = true;
+    } catch (reclaimErr) {
+      if (reclaimErr && reclaimErr.code === 'EEXIST') {
+        // Recover an abandoned .reclaim lock only if it is itself stale; never unlink unconditionally
+        try {
+          const rst = fs.lstatSync(reclaimPath);
+          if (rst.isFile() && !rst.isSymbolicLink() && Date.now() - rst.mtimeMs >= this.lockStaleMs) {
+            const reclaimTombstone = `${reclaimPath}.stale.${process.pid}.${Date.now()}.${++this._seq}`;
+            try {
+              fs.renameSync(reclaimPath, reclaimTombstone);
+              try { fs.unlinkSync(reclaimTombstone); } catch (_) {}
+            } catch (_) {
+              // Never unconditionally unlink reclaimPath on recovery failure
+            }
+          }
+        } catch (_) {
+          // Another process already finished/removed reclaimPath
+        }
+        return false;
+      }
+      if (reclaimErr && (reclaimErr.code === 'EPERM' || reclaimErr.code === 'EACCES' || reclaimErr.code === 'EBUSY')) {
+        return false;
+      }
+      throw reclaimErr;
+    }
+
+    try {
+      // Re-verify lockPath still exists, is still stale, and matches the inspected token/mtime/content
+      const current = this._readLockSnapshot(lockPath);
+      if (!current.exists || !current.readOk || !current.stat) {
+        return false;
+      }
+      if (Date.now() - current.stat.mtimeMs < this.lockStaleMs) {
+        return false;
+      }
+      if (
+        current.stat.mtimeMs !== inspected.stat.mtimeMs ||
+        current.stat.size !== inspected.stat.size ||
+        current.token !== inspected.token ||
+        current.raw !== inspected.raw
+      ) {
+        return false;
+      }
+
+      const staleTombstone = `${lockPath}.stale.${process.pid}.${Date.now()}.${++this._seq}`;
+      try {
+        fs.renameSync(lockPath, staleTombstone);
+        try {
+          fs.unlinkSync(staleTombstone);
+        } catch (_) {
+          // Tombstone unlink is best-effort; lockPath has already been atomically moved aside
+        }
+        return true;
+      } catch (_) {
+        // Never unconditionally unlink lockPath on recovery failure
+        return false;
+      }
+    } finally {
+      if (acquiredReclaim) {
+        this._releaseOwnedLockFile(reclaimPath, reclaimToken);
+      }
+    }
   }
 
   _withLock(targetPath, fn) {
@@ -661,22 +900,25 @@ class TokenizerCalibrator {
           throw new Error(`无法获取校准器锁文件 (${lockPath})：等待超时 (${this.lockTimeoutMs}ms)`);
         }
 
-        // Check and recover stale lockfile left behind by a crashed process
+        // Check and recover stale lockfile left behind by a crashed process (fenced via .reclaim lock)
         let lockExists = true;
         try {
-          const st = fs.lstatSync(lockPath);
-          permErrorStreak = 0;
-          if (Date.now() - st.mtimeMs >= this.lockStaleMs) {
-            const staleTombstone = `${lockPath}.stale.${process.pid}.${Date.now()}.${++this._seq}`;
-            try {
-              fs.renameSync(lockPath, staleTombstone);
-              try { fs.unlinkSync(staleTombstone); } catch (_) {}
-            } catch (renameErr) {
-              if (renameErr && renameErr.code !== 'ENOENT') {
-                try { fs.unlinkSync(lockPath); } catch (_) {}
-              }
+          const inspected = this._readLockSnapshot(lockPath);
+          if (!inspected.exists) {
+            lockExists = false;
+            if (err.code === 'EPERM' || err.code === 'EACCES') {
+              permErrorStreak++;
+              if (permErrorStreak >= 4) throw err;
             }
-            continue;
+          } else {
+            permErrorStreak = 0;
+            if (
+              inspected.readOk &&
+              Date.now() - inspected.stat.mtimeMs >= this.lockStaleMs &&
+              this._tryReclaimStaleLock(lockPath, inspected)
+            ) {
+              continue;
+            }
           }
         } catch (statErr) {
           if (statErr && statErr.code === 'ENOENT') {
@@ -696,35 +938,17 @@ class TokenizerCalibrator {
       }
     }
 
+    const lockCtx = { lockPath, lockToken };
     try {
-      return fn();
+      return fn(lockCtx);
     } finally {
       if (acquired) {
-        let ownsLock = true;
-        try {
-          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-          if (parsed && parsed.token && parsed.token !== lockToken) {
-            ownsLock = false;
-          }
-        } catch (_) {
-          // Best-effort ownership check
-        }
-        if (ownsLock) {
-          for (let r = 0; r < 4; r++) {
-            try {
-              fs.unlinkSync(lockPath);
-              break;
-            } catch (unlinkErr) {
-              if (unlinkErr && unlinkErr.code === 'ENOENT') break;
-              if (r < 3) sleepSync(5);
-            }
-          }
-        }
+        this._releaseOwnedLockFile(lockPath, lockToken);
       }
     }
   }
 
-  _saveUnlocked(resolved) {
+  _saveUnlocked(resolved, lockCtx = null) {
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
     const payload = JSON.stringify(this.toJSON(), null, 2);
     const tmp = `${resolved}.${process.pid}.${Date.now()}.${++this._seq}.tmp`;
@@ -733,6 +957,7 @@ class TokenizerCalibrator {
       let renamed = false;
       let lastErr = null;
       for (let attempt = 0; attempt < 6; attempt++) {
+        this._assertLockOwnership(lockCtx);
         try {
           fs.renameSync(tmp, resolved);
           renamed = true;
@@ -798,7 +1023,7 @@ class TokenizerCalibrator {
       throw new Error('未指定校准器持久化文件路径');
     }
     const resolved = path.resolve(targetPath);
-    return this._withLock(resolved, () => this._saveUnlocked(resolved));
+    return this._withLock(resolved, (lockCtx) => this._saveUnlocked(resolved, lockCtx));
   }
 
   load(sourcePath = this.statePath) {
@@ -1059,8 +1284,7 @@ function analyzeDocumentProfile(indexOrRawText) {
 
     const matchStart = lineCount === 0 && pos < lineEnd && raw.charCodeAt(pos) === 0xfeff ? pos + 1 : pos;
     const prevDigits = counts.digit;
-    const prevCode = counts.code;
-    countCharClasses(raw, counts, matchStart, lineEnd);
+    const hasPipe = scanCharClassesWithPipe(raw, counts, matchStart, lineEnd);
     const lineLen = lineEnd - matchStart;
 
     let lead = matchStart;
@@ -1095,12 +1319,9 @@ function analyzeDocumentProfile(indexOrRawText) {
       }
       if (!opened) {
         let line = null;
-        if (counts.code > prevCode) {
-          const pipeIdx = raw.indexOf('|', matchStart);
-          if (pipeIdx !== -1 && pipeIdx < lineEnd) {
-            line = raw.slice(matchStart, lineEnd);
-            if (isMarkdownTableDataRow(line)) totalTableRows++;
-          }
+        if (hasPipe) {
+          line = raw.slice(matchStart, lineEnd);
+          if (isMarkdownTableDataRow(line)) totalTableRows++;
         }
         if (counts.digit > prevDigits) {
           if (line === null) line = raw.slice(matchStart, lineEnd);

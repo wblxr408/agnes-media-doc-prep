@@ -176,6 +176,33 @@ function parseCsv(text, delimiter = ',') {
   if (!rows.length) return { headers: [], records: [] };
 
   const headers = rows[0].map((cell) => (cell.quoted ? cell.value : cell.value.trim()));
+  const headerPositions = new Map();
+  for (let idx = 0; idx < headers.length; idx++) {
+    const h = headers[idx];
+    let positions = headerPositions.get(h);
+    if (!positions) {
+      positions = [];
+      headerPositions.set(h, positions);
+    }
+    positions.push(idx);
+  }
+  const duplicates = [];
+  for (const [name, indices] of headerPositions.entries()) {
+    if (indices.length > 1) {
+      duplicates.push({ name, indices, columns: indices.map((i) => i + 1) });
+    }
+  }
+  if (duplicates.length > 0) {
+    const desc = duplicates
+      .map((d) => `${JSON.stringify(d.name)} (indices [${d.indices.join(', ')}], columns [${d.columns.join(', ')}])`)
+      .join('; ');
+    const err = new Error(`CSV_DUPLICATE_HEADER: 检测到重复规范化表头列，禁止后列静默覆盖前列: ${desc}`);
+    err.code = 'CSV_DUPLICATE_HEADER';
+    err.duplicates = duplicates;
+    err.headers = headers;
+    throw err;
+  }
+
   const records = rows.slice(1).map((cols) =>
     Object.fromEntries(
       headers.map((h, idx) => {
@@ -240,6 +267,14 @@ function analyzeBenchmarkCsv(csvText, {
     auditWarnings: []
   };
 
+  if (totalRows === 0) {
+    result.auditWarnings.push(
+      headers.length > 0
+        ? 'EMPTY_CSV_DATA: CSV 仅包含表头，数据行数为 0（分母为 0），已跳过比率与差值计算（返回 null）。'
+        : 'EMPTY_CSV_DATA: CSV 内容为空，数据行数为 0（分母为 0）。'
+    );
+  }
+
   const hasPassCol = Boolean(passCol);
   const passSet = hasPassCol ? new Set(passValues.map((x) => String(x).trim().toLowerCase())) : null;
   const rowPassFlags = records.map((r) =>
@@ -301,7 +336,7 @@ function analyzeBenchmarkCsv(csvText, {
       if (isPass) passed++;
       else failed++;
     }
-    const ratePct = totalRows ? Number(((passed / totalRows) * 100).toFixed(2)) : 0;
+    const ratePct = totalRows > 0 ? Number(((passed / totalRows) * 100).toFixed(2)) : null;
     result.passRate = {
       passed,
       failed,
@@ -315,9 +350,9 @@ function analyzeBenchmarkCsv(csvText, {
       for (const r of records) {
         if (passSet.has(String(r[baselineCol] ?? '').trim().toLowerCase())) basePassed++;
       }
-      const basePct = totalRows ? Number(((basePassed / totalRows) * 100).toFixed(2)) : 0;
-      const ppDelta = totalRows ? Number((((passed - basePassed) / totalRows) * 100).toFixed(2)) || 0 : 0;
-      const relDelta = basePassed > 0
+      const basePct = totalRows > 0 ? Number(((basePassed / totalRows) * 100).toFixed(2)) : null;
+      const ppDelta = totalRows > 0 ? Number((((passed - basePassed) / totalRows) * 100).toFixed(2)) || 0 : null;
+      const relDelta = totalRows > 0 && basePassed > 0
         ? Number((((passed - basePassed) / basePassed) * 100).toFixed(2)) || 0
         : null;
       result.comparisonVsBaseline = {
@@ -325,7 +360,9 @@ function analyzeBenchmarkCsv(csvText, {
         baselinePct: basePct,
         percentagePointDelta: ppDelta,
         relativeDeltaPct: relDelta,
-        safeStatement: `同组 ${totalRows} 题下，通过率从 ${basePassed}/${totalRows}（${basePct}%）变化为 ${passed}/${totalRows}（${ratePct}%），相差 ${ppDelta} 个百分点。`
+        safeStatement: totalRows > 0
+          ? `同组 ${totalRows} 题下，通过率从 ${basePassed}/${totalRows}（${basePct}%）变化为 ${passed}/${totalRows}（${ratePct}%），相差 ${ppDelta} 个百分点。`
+          : 'CSV 仅包含表头（0 行数据），分母为 0，无法计算通过率及相对基线差值。'
       };
     }
   }

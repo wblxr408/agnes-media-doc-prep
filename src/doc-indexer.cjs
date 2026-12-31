@@ -19,6 +19,29 @@ const {
 } = require('./adaptive-profiles.cjs');
 
 const DEFAULT_RANGE_MAX_BYTES = 20 * 1024 * 1024; // 20 MiB single-slice safety ceiling (A2AB-05)
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+const ASCII_CHAR_CLASS = new Uint8Array(128);
+for (let cp = 0; cp < 128; cp++) {
+  if (cp >= 0x30 && cp <= 0x39) {
+    ASCII_CHAR_CLASS[cp] = 1;
+  } else if (cp === 0x7c) {
+    ASCII_CHAR_CLASS[cp] = 3;
+  } else if (isCodeSymbolCodePoint(cp)) {
+    ASCII_CHAR_CLASS[cp] = 2;
+  }
+}
+
+function decodeStrictUtf8Buffer(buf) {
+  try {
+    return STRICT_UTF8_DECODER.decode(buf);
+  } catch (cause) {
+    const err = new Error(`INVALID_UTF8_INPUT: 输入 Buffer 包含无效 UTF-8 字节序列，无法保证精确字节偏移 (${cause.message})`);
+    err.code = 'INVALID_UTF8_INPUT';
+    err.cause = cause;
+    throw err;
+  }
+}
 
 function sliceByCodePoints(text, maxCodePoints) {
   let count = 0;
@@ -113,33 +136,54 @@ function truncateToTokenBudget(text, maxTokens, { modelProfile = 'generic-bpe', 
   return result;
 }
 
-function scanRangeCharClassesAndUtf8Bytes(str, start, end, counts) {
+function scanRangeCharClassesAndUtf8Bytes(str, start, end, out) {
+  let cjk = 0;
+  let latin = 0;
+  let code = 0;
+  let digit = 0;
   let utf8Bytes = 0;
+  let hasPipe = false;
+
   for (let i = start; i < end; ) {
-    const cp = str.codePointAt(i);
-    if (isCjkCodePoint(cp)) {
-      counts.cjk++;
-    } else if (cp >= 0x30 && cp <= 0x39) {
-      counts.digit++;
-    } else if (isCodeSymbolCodePoint(cp)) {
-      counts.code++;
-    } else {
-      counts.latin++;
-    }
-    if (cp <= 0x7f) {
+    const ch = str.charCodeAt(i);
+    if (ch < 0x80) {
       utf8Bytes += 1;
-      i += 1;
-    } else if (cp <= 0x7ff) {
-      utf8Bytes += 2;
-      i += 1;
-    } else if (cp <= 0xffff) {
-      utf8Bytes += 3;
-      i += 1;
+      const cls = ASCII_CHAR_CLASS[ch];
+      if (cls === 0) {
+        latin++;
+      } else if (cls === 1) {
+        digit++;
+      } else {
+        code++;
+        if (cls === 3) hasPipe = true;
+      }
+      i++;
     } else {
-      utf8Bytes += 4;
-      i += 2;
+      let cp = ch;
+      let step = 1;
+      if (ch >= 0xd800 && ch <= 0xdbff && i + 1 < end) {
+        const low = str.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          cp = ((ch - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
+          step = 2;
+        }
+      }
+      if (isCjkCodePoint(cp)) {
+        cjk++;
+      } else {
+        latin++;
+      }
+      utf8Bytes += step === 2 ? 4 : (ch <= 0x7ff ? 2 : 3);
+      i += step;
     }
   }
+
+  out.cjk = cjk;
+  out.latin = latin;
+  out.code = code;
+  out.digit = digit;
+  out.bytes = utf8Bytes;
+  out.hasPipe = hasPipe;
   return utf8Bytes;
 }
 
@@ -187,8 +231,9 @@ function indexDocument(rawText, {
   calibrator = null
 } = {}) {
   const profile = getModelProfile(modelProfile);
-  const fullBuf = Buffer.isBuffer(rawText) ? rawText : Buffer.from(String(rawText || ''), 'utf8');
-  const raw = Buffer.isBuffer(rawText) ? rawText.toString('utf8') : String(rawText || '');
+  const isBuf = Buffer.isBuffer(rawText);
+  const raw = isBuf ? decodeStrictUtf8Buffer(rawText) : String(rawText || '');
+  const fullBuf = isBuf ? rawText : Buffer.from(raw, 'utf8');
   const rawLen = raw.length;
 
   const sections = [];
@@ -221,7 +266,7 @@ function indexDocument(rawText, {
     });
   };
 
-  const lineCounts = { cjk: 0, latin: 0, code: 0, digit: 0 };
+  const lineCounts = { cjk: 0, latin: 0, code: 0, digit: 0, bytes: 0, hasPipe: false };
   let pos = 0;
   let lineIndex = 0;
   let done = false;
@@ -249,11 +294,7 @@ function indexDocument(rawText, {
     const lineChars = nextPos - pos;
     const matchStart = lineIndex === 0 && pos < lineEnd && raw.charCodeAt(pos) === 0xfeff ? pos + 1 : pos;
 
-    // Single-pass exact char-class count + UTF-8 byte length across [pos, nextPos)
-    lineCounts.cjk = 0;
-    lineCounts.latin = 0;
-    lineCounts.code = 0;
-    lineCounts.digit = 0;
+    // Single-pass exact char-class count + pipe detection + UTF-8 byte length across [pos, nextPos)
     const lineBytes = scanRangeCharClassesAndUtf8Bytes(raw, pos, nextPos, lineCounts);
     totalCounts.cjk += lineCounts.cjk;
     totalCounts.latin += lineCounts.latin;
@@ -348,11 +389,8 @@ function indexDocument(rawText, {
       if (isFencedLine) {
         acc.fencedChars += lineChars;
       } else {
-        if (lineCounts.code > 0) {
-          const pipeIdx = raw.indexOf('|', matchStart);
-          if (pipeIdx !== -1 && pipeIdx < lineEnd && isMarkdownTableDataRow(getMatchLine())) {
-            acc.tableRows += 1;
-          }
+        if (lineCounts.hasPipe && isMarkdownTableDataRow(getMatchLine())) {
+          acc.tableRows += 1;
         }
         if (lineCounts.digit > 0) {
           acc.numericTokens += countNumericTokensInLine(getMatchLine());
@@ -493,7 +531,7 @@ function sliceDocument(rawText, index, options = {}) {
     const weights = intentInfo.weights;
 
     const evaluated = allSections.map((s) => {
-      const rawSlice = fullBuf.subarray(s.byteStart, s.byteEnd).toString('utf8');
+      const rawSlice = decodeStrictUtf8Buffer(fullBuf.subarray(s.byteStart, s.byteEnd));
       const textLower = rawSlice.toLowerCase();
       const headingLower = s.heading.toLowerCase();
       const lexicalScore = terms.reduce(
@@ -531,7 +569,7 @@ function sliceDocument(rawText, index, options = {}) {
 
   const decodeSection = (s) => {
     if (decodedCache.has(s.sectionId)) return decodedCache.get(s.sectionId);
-    return fullBuf.subarray(s.byteStart, s.byteEnd).toString('utf8');
+    return decodeStrictUtf8Buffer(fullBuf.subarray(s.byteStart, s.byteEnd));
   };
 
   const tokenOpts = { modelProfile: profile, calibrator };
@@ -554,13 +592,13 @@ function sliceDocument(rawText, index, options = {}) {
     const minCoeff = Math.max(0.05, Math.min(c.cjk, c.latin, c.code, c.digit) * mult);
     const maxWindowBytes = (Math.floor(remainingTokens / minCoeff) + 4) * 4;
     if (s.byteEnd - s.byteStart <= maxWindowBytes) {
-      return fullBuf.subarray(s.byteStart, s.byteEnd).toString('utf8');
+      return decodeStrictUtf8Buffer(fullBuf.subarray(s.byteStart, s.byteEnd));
     }
     let winEnd = Math.min(s.byteEnd, s.byteStart + maxWindowBytes);
     while (winEnd > s.byteStart && winEnd < s.byteEnd && (fullBuf[winEnd] & 0xc0) === 0x80) {
       winEnd--;
     }
-    return fullBuf.subarray(s.byteStart, winEnd).toString('utf8');
+    return decodeStrictUtf8Buffer(fullBuf.subarray(s.byteStart, winEnd));
   };
 
   const acceptVerifiedSlice = (s, candidateContent, capTokens, remainingBudget, {
@@ -665,6 +703,40 @@ function sliceDocument(rawText, index, options = {}) {
     }
     if (rankedCandidates.length > coLeaders.length) truncated = true;
   } else {
+    let candidateTokens = null;
+    let suffixMinTokens = null;
+    if (isQueryMode && rankedCandidates.length > 0) {
+      const n = rankedCandidates.length;
+      candidateTokens = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        candidateTokens[i] = getSectionTokens(rankedCandidates[i].section);
+      }
+      // Build O(N) suffix-min over score-qualified subsequent peers j > i (score[j] >= score[i] * 0.7).
+      // Because rankedCandidates is sorted descending by score, the qualified window (i, right)
+      // has monotonically non-decreasing endpoints, so a monotonic deque yields O(1) lookup per candidate.
+      suffixMinTokens = new Float64Array(n);
+      const deque = new Int32Array(n);
+      let head = 0;
+      let tail = 0;
+      let right = 0;
+      for (let i = 0; i < n; i++) {
+        const threshold = rankedCandidates[i].score * 0.7;
+        if (right <= i) right = i + 1;
+        while (right < n && rankedCandidates[right].score >= threshold) {
+          const tok = candidateTokens[right];
+          while (tail > head && candidateTokens[deque[tail - 1]] >= tok) {
+            tail--;
+          }
+          deque[tail++] = right;
+          right++;
+        }
+        while (head < tail && deque[head] <= i) {
+          head++;
+        }
+        suffixMinTokens[i] = head < tail ? candidateTokens[deque[head]] : Infinity;
+      }
+    }
+
     for (let i = 0; i < rankedCandidates.length; i++) {
       const { section: s, score } = rankedCandidates[i];
       const remainingBudget = effectiveMaxTokens - usedTokens;
@@ -673,7 +745,7 @@ function sliceDocument(rawText, index, options = {}) {
         break;
       }
 
-      const sectionTokens = getSectionTokens(s);
+      const sectionTokens = candidateTokens ? candidateTokens[i] : getSectionTokens(s);
 
       // Pre-check token budget BEFORE decoding section bytes to UTF-8
       if (sectionTokens <= remainingBudget) {
@@ -708,10 +780,8 @@ function sliceDocument(rawText, index, options = {}) {
         truncated = true;
         break;
       } else if (isQueryMode && remainingBudget >= 40) {
-        // Check if another subsequent high-scoring candidate fits whole; if not, allocate remaining budget to this higher-ranked match
-        const hasFittingPeer = rankedCandidates
-          .slice(i + 1)
-          .some((peer) => peer.score >= score * 0.7 && getSectionTokens(peer.section) <= remainingBudget);
+        // O(1) check via precomputed suffixMinTokens whether a subsequent score-qualified peer fits whole
+        const hasFittingPeer = suffixMinTokens[i] <= remainingBudget;
         if (!hasFittingPeer) {
           const content = decodeSectionWindow(s, remainingBudget);
           const trimmed = truncateToTokenBudget(content, remainingBudget, tokenOpts);
@@ -827,7 +897,7 @@ function readIndexedSection(filePath, section, rootDirOrOptions = null, extraOpt
   }
 
   const profile = getModelProfile(modelProfile);
-  const content = buf.toString('utf8');
+  const content = decodeStrictUtf8Buffer(buf);
   const estimatedTokens = estimateTokens(content, { modelProfile: profile, calibrator });
 
   return {
