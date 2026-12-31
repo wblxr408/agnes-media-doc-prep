@@ -1,31 +1,24 @@
 'use strict';
-const { sha256Buffer } = require('./cache-store.cjs');
+const fs = require('node:fs');
+const path = require('node:path');
+const { sha256Buffer, safeResolveWithin } = require('./cache-store.cjs');
+const {
+  isCjkCodePoint,
+  isCodeSymbolCodePoint,
+  countCharClasses,
+  getModelProfile,
+  estimateTokensFromCounts,
+  estimateTokens,
+  estimateTextCostUsd,
+  usdBudgetToTokenCap,
+  classifyQueryIntent,
+  isMarkdownTableDataRow,
+  countNumericTokensInLine,
+  finalizeSectionProfile,
+  analyzeDocumentProfile
+} = require('./adaptive-profiles.cjs');
 
-function isCjkCodePoint(cp) {
-  return (
-    (cp >= 0x4e00 && cp <= 0x9fff) ||
-    (cp >= 0x3000 && cp <= 0x303f) ||
-    (cp >= 0xff00 && cp <= 0xffef) ||
-    (cp >= 0x20000 && cp <= 0x323af)
-  );
-}
-
-/**
- * Calibrated mixed CJK + Latin token estimator (much closer to real BPE tokenizers than naive chars/4).
- * CJK characters average ~1.35 tokens/char on mixed UTF-8/GPT/Claude tokenizers; Latin/code ~0.28 tokens/char.
- */
-function estimateTokens(text) {
-  const s = String(text || '');
-  let cjk = 0;
-  let other = 0;
-  for (let i = 0; i < s.length; ) {
-    const cp = s.codePointAt(i);
-    if (isCjkCodePoint(cp)) cjk++;
-    else other++;
-    i += cp > 0xffff ? 2 : 1;
-  }
-  return Math.ceil(cjk * 1.35 + other * 0.28);
-}
+const DEFAULT_RANGE_MAX_BYTES = 20 * 1024 * 1024; // 20 MiB single-slice safety ceiling (A2AB-05)
 
 function sliceByCodePoints(text, maxCodePoints) {
   let count = 0;
@@ -38,21 +31,49 @@ function sliceByCodePoints(text, maxCodePoints) {
   return text.slice(0, i);
 }
 
-function truncateToTokenBudget(text, maxTokens) {
+function truncateToTokenBudget(text, maxTokens, { modelProfile = 'generic-bpe', calibrator = null } = {}) {
   if (maxTokens <= 0 || !text) return '';
+  const profile = getModelProfile(modelProfile);
+  const c = profile.coefficients;
+  const sameNonCjk = c.latin === c.code && c.latin === c.digit;
+  const mult = calibrator && typeof calibrator.getMultiplier === 'function'
+    ? calibrator.getMultiplier(profile.name)
+    : 1;
+
   let cjk = 0;
-  let other = 0;
+  let latin = 0;
+  let code = 0;
+  let digit = 0;
   let cutIndex = 0;
 
   for (let i = 0; i < text.length; ) {
     const cp = text.codePointAt(i);
     const step = cp > 0xffff ? 2 : 1;
-    const isCjk = isCjkCodePoint(cp);
-    const nextCjk = isCjk ? cjk + 1 : cjk;
-    const nextOther = isCjk ? other : other + 1;
-    if (Math.ceil(nextCjk * 1.35 + nextOther * 0.28) > maxTokens) break;
+    let nextCjk = cjk;
+    let nextLatin = latin;
+    let nextCode = code;
+    let nextDigit = digit;
+
+    if (isCjkCodePoint(cp)) {
+      nextCjk++;
+    } else if (cp >= 0x30 && cp <= 0x39) {
+      nextDigit++;
+    } else if (isCodeSymbolCodePoint(cp)) {
+      nextCode++;
+    } else {
+      nextLatin++;
+    }
+
+    const raw = sameNonCjk
+      ? nextCjk * c.cjk + (nextLatin + nextCode + nextDigit) * c.latin
+      : nextCjk * c.cjk + nextLatin * c.latin + nextCode * c.code + nextDigit * c.digit;
+
+    if (Math.ceil(raw * mult) > maxTokens) break;
+
     cjk = nextCjk;
-    other = nextOther;
+    latin = nextLatin;
+    code = nextCode;
+    digit = nextDigit;
     i += step;
     cutIndex = i;
   }
@@ -93,24 +114,59 @@ function splitLinesPreserveEol(str) {
   return lines;
 }
 
+function createSectionAccumulator() {
+  return {
+    counts: { cjk: 0, latin: 0, code: 0, digit: 0 },
+    chars: 0,
+    lineCount: 0,
+    fencedChars: 0,
+    codeBlocks: 0,
+    tableRows: 0,
+    numericTokens: 0
+  };
+}
+
+function decodeUtf8Prefix(fullBuf, startByte, endByte, maxBytes = 4096) {
+  if (endByte - startByte <= maxBytes) {
+    return fullBuf.subarray(startByte, endByte).toString('utf8');
+  }
+  let winEnd = startByte + maxBytes;
+  while (winEnd > startByte && winEnd < endByte && (fullBuf[winEnd] & 0xc0) === 0x80) {
+    winEnd--;
+  }
+  return fullBuf.subarray(startByte, winEnd).toString('utf8');
+}
+
 /**
  * Progressive Disclosure Structural Indexer for Markdown & plain docs.
- * Produces a tiny TOC manifest with exact UTF-8 byte offsets (ContextRail compatible) so Agents fetch ONLY needed sections.
+ * Produces a tiny TOC manifest with exact UTF-8 byte offsets (ContextRail compatible)
+ * and single-pass O(N) per-section content density profiles so Agents fetch ONLY needed sections.
  */
-function indexDocument(rawText, { docName = 'document.md' } = {}) {
+function indexDocument(rawText, {
+  docName = 'document.md',
+  modelProfile = 'generic-bpe',
+  calibrator = null
+} = {}) {
+  const profile = getModelProfile(modelProfile);
   const fullBuf = Buffer.isBuffer(rawText) ? rawText : Buffer.from(String(rawText || ''), 'utf8');
   const raw = Buffer.isBuffer(rawText) ? rawText.toString('utf8') : String(rawText || '');
   const lines = splitLinesPreserveEol(raw);
 
   const sections = [];
+  const totalCounts = { cjk: 0, latin: 0, code: 0, digit: 0 };
   let cur = null;
   let byteCursor = 0;
   let activeFence = null; // { char: '`' | '~', len: number }
 
   const flush = (endLine, endByte) => {
     if (!cur) return;
-    const sliceText = fullBuf.subarray(cur.byteStart, endByte).toString('utf8');
-    const previewBody = sliceText.replace(/^\uFEFF? {0,3}#+[^\r\n]*(?:\r\n|\n|\r)?/, '').trim();
+    let previewSrc = decodeUtf8Prefix(fullBuf, cur.byteStart, endByte, 4096);
+    let previewBody = previewSrc.replace(/^\uFEFF? {0,3}#+[^\r\n]*(?:\r\n|\n|\r)?/, '').trim();
+    if (previewBody.length < 110 && endByte - cur.byteStart > 4096) {
+      previewSrc = fullBuf.subarray(cur.byteStart, endByte).toString('utf8');
+      previewBody = previewSrc.replace(/^\uFEFF? {0,3}#+[^\r\n]*(?:\r\n|\n|\r)?/, '').trim();
+    }
+    const sectionTokens = estimateTokensFromCounts(cur.acc.counts, { modelProfile: profile, calibrator });
     sections.push({
       sectionId: `SEC-${String(sections.length + 1).padStart(2, '0')}`,
       level: cur.level,
@@ -119,18 +175,37 @@ function indexDocument(rawText, { docName = 'document.md' } = {}) {
       lineEnd: endLine,
       byteStart: cur.byteStart,
       byteEnd: endByte,
-      chars: sliceText.length,
-      estimatedTokens: estimateTokens(sliceText),
-      preview: sliceByCodePoints(previewBody, 110)
+      chars: cur.acc.chars,
+      estimatedTokens: sectionTokens,
+      preview: sliceByCodePoints(previewBody, 110),
+      _acc: cur.acc
     });
   };
+
+  const lineCounts = { cjk: 0, latin: 0, code: 0, digit: 0 };
 
   for (let i = 0; i < lines.length; i++) {
     const { text: line, eol } = lines[i];
     const lineBytes = Buffer.byteLength(line, 'utf8') + Buffer.byteLength(eol, 'utf8');
     const matchLine = i === 0 && line.startsWith('\uFEFF') ? line.slice(1) : line;
 
+    // Count exact characters for full-doc single-pass token estimation
+    lineCounts.cjk = 0;
+    lineCounts.latin = 0;
+    lineCounts.code = 0;
+    lineCounts.digit = 0;
+    countCharClasses(line, lineCounts);
+    if (eol) countCharClasses(eol, lineCounts);
+    totalCounts.cjk += lineCounts.cjk;
+    totalCounts.latin += lineCounts.latin;
+    totalCounts.code += lineCounts.code;
+    totalCounts.digit += lineCounts.digit;
+
+    let isFencedLine = false;
+    let openedFence = false;
+
     if (activeFence) {
+      isFencedLine = true;
       const closeRe = activeFence.char === '`' ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/;
       const closeMatch = matchLine.match(closeRe);
       if (closeMatch && closeMatch[1].length >= activeFence.len) {
@@ -140,17 +215,54 @@ function indexDocument(rawText, { docName = 'document.md' } = {}) {
       const openFence = matchLine.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
       if (openFence && (openFence[1][0] === '~' || !openFence[2].includes('`'))) {
         if (!cur) {
-          cur = { level: 0, heading: '(导语/前置内容)', lineStart: i + 1, byteStart: byteCursor };
+          cur = {
+            level: 0,
+            heading: '(导语/前置内容)',
+            lineStart: i + 1,
+            byteStart: byteCursor,
+            acc: createSectionAccumulator()
+          };
         }
         activeFence = { char: openFence[1][0], len: openFence[1].length };
+        isFencedLine = true;
+        openedFence = true;
       } else {
         const hMatch = matchLine.match(/^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/);
         if (hMatch) {
           flush(i, byteCursor);
-          cur = { level: hMatch[1].length, heading: hMatch[2], lineStart: i + 1, byteStart: byteCursor };
+          cur = {
+            level: hMatch[1].length,
+            heading: hMatch[2],
+            lineStart: i + 1,
+            byteStart: byteCursor,
+            acc: createSectionAccumulator()
+          };
         } else if (!cur && matchLine.trim()) {
-          cur = { level: 0, heading: '(导语/前置内容)', lineStart: i + 1, byteStart: byteCursor };
+          cur = {
+            level: 0,
+            heading: '(导语/前置内容)',
+            lineStart: i + 1,
+            byteStart: byteCursor,
+            acc: createSectionAccumulator()
+          };
         }
+      }
+    }
+
+    if (cur) {
+      const acc = cur.acc;
+      acc.counts.cjk += lineCounts.cjk;
+      acc.counts.latin += lineCounts.latin;
+      acc.counts.code += lineCounts.code;
+      acc.counts.digit += lineCounts.digit;
+      acc.chars += line.length + eol.length;
+      acc.lineCount += 1;
+      if (openedFence) acc.codeBlocks += 1;
+      if (isFencedLine) {
+        acc.fencedChars += line.length + eol.length;
+      } else {
+        if (lineCounts.code > 0 && isMarkdownTableDataRow(matchLine)) acc.tableRows += 1;
+        if (lineCounts.digit > 0) acc.numericTokens += countNumericTokensInLine(matchLine);
       }
     }
 
@@ -158,56 +270,165 @@ function indexDocument(rawText, { docName = 'document.md' } = {}) {
   }
   flush(lines.length, fullBuf.length);
 
-  const totalTokens = estimateTokens(raw);
+  // Finalize per-section content density profiles in O(sectionCount)
+  for (let idx = 0; idx < sections.length; idx++) {
+    const s = sections[idx];
+    s.profile = finalizeSectionProfile(s._acc, {
+      heading: s.heading,
+      level: s.level,
+      index: idx,
+      totalSections: sections.length
+    });
+    delete s._acc;
+  }
+
+  const totalTokens = estimateTokensFromCounts(totalCounts, { modelProfile: profile, calibrator });
   const tocManifest = {
     docName,
+    modelProfile: profile.name,
     contentHash: sha256Buffer(fullBuf),
     totalBytes: fullBuf.length,
     totalLines: lines.length,
     totalEstimatedTokens: totalTokens,
+    estimatedFullDocCostUsd: estimateTextCostUsd(totalTokens, profile, 'input'),
     sectionCount: sections.length,
     sections
   };
+  tocManifest.docProfile = analyzeDocumentProfile(tocManifest);
   tocManifest.tocEstimatedTokens = estimateTokens(
-    JSON.stringify(sections.map((s) => ({ id: s.sectionId, h: s.heading, tok: s.estimatedTokens })))
+    JSON.stringify(sections.map((s) => ({ id: s.sectionId, h: s.heading, tok: s.estimatedTokens }))),
+    { modelProfile: profile, calibrator }
   );
   return tocManifest;
 }
 
+function tokenizeQuery(query) {
+  const rawTerms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const terms = [];
+  for (const t of rawTerms) {
+    const cleaned = t.replace(/^[?!.,;:"'()[\]{}（）？！。，；：“”]+|[?!.,;:"'()[\]{}（）？！。，；：“”]+$/g, '');
+    if (cleaned) terms.push(cleaned);
+  }
+  return [...new Set(terms)];
+}
+
+function computeIntentBonus(section, intentInfo) {
+  if (!intentInfo || intentInfo.intent === 'general') return 0;
+  const p = section.profile;
+  if (!p) return 0;
+  const w = intentInfo.weights;
+
+  if (intentInfo.intent === 'exact-metric') {
+    const tablePart = p.tableRows > 0 ? Math.min(1, p.tableRows / 2) * w.tableNumericBoost * 0.65 : 0;
+    const densityPart = p.tableNumericDensity * w.tableNumericBoost * 0.65;
+    const numPart = p.numericTokens > 0 && p.tableRows === 0 ? Math.min(1, p.numericTokens / 4) * 1.4 : 0;
+    return Number((tablePart + densityPart + numPart).toFixed(4));
+  }
+
+  if (intentInfo.intent === 'code-lookup') {
+    const blockPart = p.codeBlocks > 0 ? w.codeBoost * 0.55 : 0;
+    const ratioPart = Math.min(1, p.codeRatio * 2.2) * w.codeBoost * 0.65;
+    return Number((blockPart + ratioPart).toFixed(4));
+  }
+
+  if (intentInfo.intent === 'summary-overview') {
+    const levelPart = (section.level === 1 ? 0.55 : section.level === 2 ? 0.3 : 0) * w.summaryPositionBoost;
+    const introPart = (p.isIntro ? 0.45 : 0) * w.summaryPositionBoost;
+    const conclusionPart = (p.isConclusion ? 0.5 : 0) * w.summaryPositionBoost;
+    const headingPart = (p.isSummaryHeading ? 0.75 : 0) * w.summaryPositionBoost;
+    return Number((levelPart + introPart + conclusionPart + headingPart).toFixed(4));
+  }
+
+  return 0;
+}
+
 /**
- * Fetch exact section(s) within a strict token budget (progressive disclosure).
+ * Fetch exact section(s) within a strict token or USD budget (progressive disclosure).
+ * Adapts scoring weights by query intent & section density profile, supports modelProfile/calibrator/maxCostUsd,
+ * and avoids decoding sections outside budget.
  */
-function sliceDocument(rawText, index, { sectionIds = [], query = '', maxTokens = 2000 } = {}) {
-  if (typeof maxTokens !== 'number' || !Number.isFinite(maxTokens) || maxTokens <= 0) {
+function sliceDocument(rawText, index, options = {}) {
+  const {
+    sectionIds = [],
+    query = '',
+    maxTokens,
+    maxCostUsd = null,
+    modelProfile = index?.modelProfile || 'generic-bpe',
+    calibrator = null
+  } = options || {};
+
+  if (maxTokens !== undefined && (typeof maxTokens !== 'number' || !Number.isFinite(maxTokens) || maxTokens <= 0)) {
     throw new Error('maxTokens 必须是大于 0 的有限数值');
+  }
+  if (maxCostUsd !== null && maxCostUsd !== undefined && (typeof maxCostUsd !== 'number' || !Number.isFinite(maxCostUsd) || maxCostUsd <= 0)) {
+    throw new Error('maxCostUsd 必须是大于 0 的有限数值');
+  }
+
+  const profile = getModelProfile(modelProfile);
+  const costTokenCap = maxCostUsd != null ? usdBudgetToTokenCap(maxCostUsd, profile, 'input') : null;
+  let effectiveMaxTokens;
+  if (maxTokens !== undefined && costTokenCap !== null) {
+    effectiveMaxTokens = Math.min(maxTokens, costTokenCap);
+  } else if (maxTokens !== undefined) {
+    effectiveMaxTokens = maxTokens;
+  } else if (costTokenCap !== null) {
+    effectiveMaxTokens = costTokenCap;
+  } else {
+    effectiveMaxTokens = 2000;
   }
 
   const fullBuf = Buffer.isBuffer(rawText) ? rawText : Buffer.from(String(rawText || ''), 'utf8');
-  let candidates = Array.isArray(index?.sections) ? index.sections : [];
+  const allSections = Array.isArray(index?.sections) ? index.sections : [];
   const decodedCache = new Map();
+  let intentInfo = null;
+  let rankedCandidates = [];
+  const isQueryMode = sectionIds.length === 0 && Boolean(query && query.trim());
 
   if (sectionIds.length > 0) {
     const wanted = new Set(sectionIds);
-    candidates = candidates.filter((s) => wanted.has(s.sectionId));
-  } else if (query && query.trim()) {
-    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    candidates = candidates
-      .map((s) => {
-        const rawSlice = fullBuf.subarray(s.byteStart, s.byteEnd).toString('utf8');
-        const textLower = rawSlice.toLowerCase();
-        const headingLower = s.heading.toLowerCase();
-        const score = terms.reduce(
-          (acc, t) => acc + (headingLower.includes(t) ? 3 : 0) + (textLower.includes(t) ? 1 : 0),
-          0
-        );
-        return { section: s, score, rawSlice };
-      })
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .map((x) => {
-        decodedCache.set(x.section.sectionId, x.rawSlice);
-        return x.section;
-      });
+    rankedCandidates = allSections
+      .filter((s) => wanted.has(s.sectionId))
+      .map((s) => ({ section: s, score: 1 }));
+  } else if (isQueryMode) {
+    intentInfo = classifyQueryIntent(query);
+    const terms = tokenizeQuery(query);
+    const weights = intentInfo.weights;
+
+    const evaluated = allSections.map((s) => {
+      const rawSlice = fullBuf.subarray(s.byteStart, s.byteEnd).toString('utf8');
+      const textLower = rawSlice.toLowerCase();
+      const headingLower = s.heading.toLowerCase();
+      const lexicalScore = terms.reduce(
+        (acc, t) => acc + (headingLower.includes(t) ? weights.heading : 0) + (textLower.includes(t) ? weights.lexical : 0),
+        0
+      );
+      const intentBonus = computeIntentBonus(s, intentInfo);
+      return {
+        section: s,
+        lexicalScore,
+        intentBonus,
+        score: Number((lexicalScore + intentBonus).toFixed(4)),
+        rawSlice
+      };
+    });
+
+    const lexicalMatched = evaluated.filter((x) => x.lexicalScore > 0);
+    const activePool = lexicalMatched.length > 0
+      ? lexicalMatched
+      : evaluated.filter((x) => x.intentBonus > 0);
+
+    activePool.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.lexicalScore !== a.lexicalScore) return b.lexicalScore - a.lexicalScore;
+      return a.section.byteStart - b.section.byteStart;
+    });
+
+    rankedCandidates = activePool.map((x) => {
+      decodedCache.set(x.section.sectionId, x.rawSlice);
+      return { section: x.section, score: x.score };
+    });
+  } else {
+    rankedCandidates = allSections.map((s) => ({ section: s, score: 1 }));
   }
 
   const decodeSection = (s) => {
@@ -215,14 +436,31 @@ function sliceDocument(rawText, index, { sectionIds = [], query = '', maxTokens 
     return fullBuf.subarray(s.byteStart, s.byteEnd).toString('utf8');
   };
 
+  const getSectionTokens = (s) => {
+    if (s.profile && s.profile.counts) {
+      return estimateTokensFromCounts(s.profile.counts, { modelProfile: profile, calibrator });
+    }
+    const mult = calibrator && typeof calibrator.getMultiplier === 'function'
+      ? calibrator.getMultiplier(profile.name)
+      : 1;
+    if (Number.isFinite(s.estimatedTokens) && profile.name === (index?.modelProfile || 'generic-bpe') && mult === 1) {
+      return s.estimatedTokens;
+    }
+    return estimateTokens(decodeSection(s), { modelProfile: profile, calibrator });
+  };
+
   const decodeSectionWindow = (s, remainingTokens) => {
     if (decodedCache.has(s.sectionId)) return decodedCache.get(s.sectionId);
-    const maxWindowBytes = (Math.floor(remainingTokens / 0.28) + 4) * 4;
+    const c = profile.coefficients;
+    const mult = calibrator && typeof calibrator.getMultiplier === 'function'
+      ? calibrator.getMultiplier(profile.name)
+      : 1;
+    const minCoeff = Math.max(0.05, Math.min(c.cjk, c.latin, c.code, c.digit) * mult);
+    const maxWindowBytes = (Math.floor(remainingTokens / minCoeff) + 4) * 4;
     if (s.byteEnd - s.byteStart <= maxWindowBytes) {
       return fullBuf.subarray(s.byteStart, s.byteEnd).toString('utf8');
     }
     let winEnd = Math.min(s.byteEnd, s.byteStart + maxWindowBytes);
-    // Align window end on a UTF-8 code point boundary (do not cut inside a multi-byte sequence)
     while (winEnd > s.byteStart && winEnd < s.byteEnd && (fullBuf[winEnd] & 0xc0) === 0x80) {
       winEnd--;
     }
@@ -233,60 +471,263 @@ function sliceDocument(rawText, index, { sectionIds = [], query = '', maxTokens 
   let usedTokens = 0;
   let truncated = false;
 
-  for (const s of candidates) {
-    if (usedTokens >= maxTokens) {
-      truncated = true;
-      break;
-    }
+  if (effectiveMaxTokens <= 0) {
+    truncated = rankedCandidates.length > 0;
+  } else if (
+    isQueryMode &&
+    rankedCandidates.length >= 2 &&
+    effectiveMaxTokens >= 80 &&
+    getSectionTokens(rankedCandidates[0].section) > effectiveMaxTokens
+  ) {
+    // Dynamic score-proportional budget split across top co-leading sections when #1 alone exceeds budget
+    const topScore = rankedCandidates[0].score;
+    const coLeaders = rankedCandidates
+      .filter((c) => c.score >= topScore * 0.45)
+      .slice(0, 3);
+    let remainingScore = coLeaders.reduce((sum, c) => sum + Math.max(0.01, c.score), 0);
 
-    const sectionTokens = Number.isFinite(s.estimatedTokens)
-      ? s.estimatedTokens
-      : estimateTokens(decodeSection(s));
+    for (let i = 0; i < coLeaders.length; i++) {
+      const { section: s, score } = coLeaders[i];
+      const remainingBudget = effectiveMaxTokens - usedTokens;
+      if (remainingBudget <= 0) {
+        truncated = true;
+        break;
+      }
+      const sectionTokens = getSectionTokens(s);
+      const isLastLeader = i === coLeaders.length - 1;
+      const proportionalCap = isLastLeader
+        ? remainingBudget
+        : Math.min(
+            remainingBudget,
+            Math.max(30, Math.floor((remainingBudget * Math.max(0.01, score)) / Math.max(0.01, remainingScore)))
+          );
+      remainingScore -= Math.max(0.01, score);
 
-    // Pre-check token budget BEFORE decoding section bytes to UTF-8
-    if (usedTokens + sectionTokens <= maxTokens) {
-      const content = decodeSection(s);
-      picked.push({
-        sectionId: s.sectionId,
-        heading: s.heading,
-        byteStart: s.byteStart,
-        byteEnd: s.byteEnd,
-        estimatedTokens: sectionTokens,
-        content
-      });
-      usedTokens += sectionTokens;
-    } else if (picked.length === 0) {
-      const remaining = maxTokens - usedTokens;
-      const content = decodeSectionWindow(s, remaining);
-      const trimmed = truncateToTokenBudget(content, remaining);
-      if (trimmed.length > 0) {
-        const trimmedTokens = estimateTokens(trimmed);
+      if (sectionTokens <= proportionalCap) {
+        const content = decodeSection(s);
         picked.push({
           sectionId: s.sectionId,
           heading: s.heading,
           byteStart: s.byteStart,
-          byteEnd: s.byteStart + Buffer.byteLength(trimmed, 'utf8'),
-          estimatedTokens: trimmedTokens,
-          content: trimmed,
-          truncated: true
+          byteEnd: s.byteEnd,
+          estimatedTokens: sectionTokens,
+          score,
+          content
         });
-        usedTokens += trimmedTokens;
+        usedTokens += sectionTokens;
+      } else {
+        const content = decodeSectionWindow(s, proportionalCap);
+        const trimmed = truncateToTokenBudget(content, proportionalCap, { modelProfile: profile, calibrator });
+        if (trimmed.length > 0) {
+          const trimmedTokens = estimateTokens(trimmed, { modelProfile: profile, calibrator });
+          picked.push({
+            sectionId: s.sectionId,
+            heading: s.heading,
+            byteStart: s.byteStart,
+            byteEnd: s.byteStart + Buffer.byteLength(trimmed, 'utf8'),
+            estimatedTokens: trimmedTokens,
+            score,
+            content: trimmed,
+            truncated: true
+          });
+          usedTokens += trimmedTokens;
+        }
+        truncated = true;
       }
-      truncated = true;
-      break;
-    } else {
-      truncated = true;
+    }
+    if (rankedCandidates.length > coLeaders.length) truncated = true;
+  } else {
+    for (let i = 0; i < rankedCandidates.length; i++) {
+      const { section: s, score } = rankedCandidates[i];
+      if (usedTokens >= effectiveMaxTokens) {
+        truncated = true;
+        break;
+      }
+
+      const sectionTokens = getSectionTokens(s);
+
+      // Pre-check token budget BEFORE decoding section bytes to UTF-8
+      if (usedTokens + sectionTokens <= effectiveMaxTokens) {
+        const content = decodeSection(s);
+        const sliceObj = {
+          sectionId: s.sectionId,
+          heading: s.heading,
+          byteStart: s.byteStart,
+          byteEnd: s.byteEnd,
+          estimatedTokens: sectionTokens,
+          content
+        };
+        if (isQueryMode) sliceObj.score = score;
+        picked.push(sliceObj);
+        usedTokens += sectionTokens;
+      } else if (picked.length === 0) {
+        const remaining = effectiveMaxTokens - usedTokens;
+        const content = decodeSectionWindow(s, remaining);
+        const trimmed = truncateToTokenBudget(content, remaining, { modelProfile: profile, calibrator });
+        if (trimmed.length > 0) {
+          const trimmedTokens = estimateTokens(trimmed, { modelProfile: profile, calibrator });
+          const sliceObj = {
+            sectionId: s.sectionId,
+            heading: s.heading,
+            byteStart: s.byteStart,
+            byteEnd: s.byteStart + Buffer.byteLength(trimmed, 'utf8'),
+            estimatedTokens: trimmedTokens,
+            content: trimmed,
+            truncated: true
+          };
+          if (isQueryMode) sliceObj.score = score;
+          picked.push(sliceObj);
+          usedTokens += trimmedTokens;
+        }
+        truncated = true;
+        break;
+      } else if (isQueryMode && effectiveMaxTokens - usedTokens >= 40) {
+        // Check if another subsequent high-scoring candidate fits whole; if not, allocate remaining budget to this higher-ranked match
+        const remaining = effectiveMaxTokens - usedTokens;
+        const hasFittingPeer = rankedCandidates
+          .slice(i + 1)
+          .some((peer) => peer.score >= score * 0.7 && getSectionTokens(peer.section) <= remaining);
+        if (!hasFittingPeer) {
+          const content = decodeSectionWindow(s, remaining);
+          const trimmed = truncateToTokenBudget(content, remaining, { modelProfile: profile, calibrator });
+          if (trimmed.length > 0) {
+            const trimmedTokens = estimateTokens(trimmed, { modelProfile: profile, calibrator });
+            picked.push({
+              sectionId: s.sectionId,
+              heading: s.heading,
+              byteStart: s.byteStart,
+              byteEnd: s.byteStart + Buffer.byteLength(trimmed, 'utf8'),
+              estimatedTokens: trimmedTokens,
+              score,
+              content: trimmed,
+              truncated: true
+            });
+            usedTokens += trimmedTokens;
+          }
+          truncated = true;
+          break;
+        }
+        truncated = true;
+      } else {
+        truncated = true;
+      }
     }
   }
 
+  const fullDocTokensForProfile = index?.docProfile?.counts
+    ? estimateTokensFromCounts(index.docProfile.counts, { modelProfile: profile, calibrator })
+    : (Number.isFinite(index?.totalEstimatedTokens) ? index.totalEstimatedTokens : usedTokens);
+  const savedTokensVsFullDoc = Math.max(0, fullDocTokensForProfile - usedTokens);
+
   return {
     contentHash: index.contentHash,
-    budgetTokens: maxTokens,
+    modelProfile: profile.name,
+    queryIntent: intentInfo
+      ? { intent: intentInfo.intent, confidence: intentInfo.confidence, signals: intentInfo.signals }
+      : null,
+    budgetTokens: effectiveMaxTokens,
+    maxCostUsd: maxCostUsd ?? null,
     usedTokens,
-    savedTokensVsFullDoc: Math.max(0, index.totalEstimatedTokens - usedTokens),
+    estimatedCostUsd: estimateTextCostUsd(usedTokens, profile, 'input'),
+    savedTokensVsFullDoc,
+    savedCostUsdVsFullDoc: estimateTextCostUsd(savedTokensVsFullDoc, profile, 'input'),
     truncated,
     slices: picked
   };
 }
 
-module.exports = { estimateTokens, indexDocument, sliceDocument };
+/**
+ * Bounded disk range reader using fs.openSync + fs.readSync.
+ * Reads ONLY the exact [byteStart, byteEnd) bytes of an indexed section without loading large files into RAM.
+ * Enforces A2AB-16 path sandbox (when rootDir provided), symlink rejection, and A2AB-05 slice byte ceiling.
+ */
+function readIndexedSection(filePath, section, rootDirOrOptions = null, extraOptions = {}) {
+  let rootDir = null;
+  let opts = extraOptions || {};
+  if (typeof rootDirOrOptions === 'string') {
+    rootDir = rootDirOrOptions;
+  } else if (rootDirOrOptions && typeof rootDirOrOptions === 'object') {
+    opts = { ...rootDirOrOptions, ...opts };
+    rootDir = opts.rootDir || null;
+  }
+
+  const {
+    maxBytes = DEFAULT_RANGE_MAX_BYTES,
+    modelProfile = 'generic-bpe',
+    calibrator = null
+  } = opts;
+
+  if (typeof filePath !== 'string' || !filePath.trim()) {
+    throw new Error('filePath 必须是非空文件路径');
+  }
+  if (!section || typeof section !== 'object') {
+    throw new Error('section 必须是包含 byteStart/byteEnd 的章节对象');
+  }
+  const { byteStart, byteEnd } = section;
+  if (!Number.isInteger(byteStart) || byteStart < 0) {
+    throw new Error('section.byteStart 必须是非负整数');
+  }
+  if (!Number.isInteger(byteEnd) || byteEnd < byteStart) {
+    throw new Error('section.byteEnd 必须是大于等于 byteStart 的整数');
+  }
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
+    throw new Error('maxBytes 必须是正整数');
+  }
+
+  const resolved = rootDir ? safeResolveWithin(rootDir, filePath) : path.resolve(filePath);
+  const st = fs.lstatSync(resolved);
+  if (!st.isFile() || st.isSymbolicLink()) {
+    throw new Error('仅允许读取普通本地文件');
+  }
+  if (byteEnd > st.size) {
+    throw new Error(`区间越界: byteEnd (${byteEnd}) 超出文件实际字节数 (${st.size})`);
+  }
+
+  const length = byteEnd - byteStart;
+  if (length > maxBytes) {
+    throw new Error(`章节区间超出安全体积上限 (${length} > ${maxBytes})`);
+  }
+
+  const buf = Buffer.alloc(length);
+  let totalRead = 0;
+  if (length > 0) {
+    const fd = fs.openSync(resolved, 'r');
+    try {
+      while (totalRead < length) {
+        const n = fs.readSync(fd, buf, totalRead, length - totalRead, byteStart + totalRead);
+        if (n === 0) break;
+        totalRead += n;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (totalRead !== length) {
+      throw new Error(`区间读取不完整: 预期 ${length} 字节，实际读取 ${totalRead} 字节`);
+    }
+  }
+
+  const profile = getModelProfile(modelProfile);
+  const content = buf.toString('utf8');
+  const estimatedTokens = estimateTokens(content, { modelProfile: profile, calibrator });
+
+  return {
+    filePath: resolved,
+    sectionId: section.sectionId ?? null,
+    heading: section.heading ?? null,
+    byteStart,
+    byteEnd,
+    bytesRead: totalRead,
+    fileTotalBytes: st.size,
+    modelProfile: profile.name,
+    estimatedTokens,
+    estimatedCostUsd: estimateTextCostUsd(estimatedTokens, profile, 'input'),
+    content
+  };
+}
+
+module.exports = {
+  estimateTokens,
+  indexDocument,
+  sliceDocument,
+  readIndexedSection
+};
