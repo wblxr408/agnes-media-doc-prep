@@ -206,6 +206,29 @@ function analyzeBenchmarkCsv(csvText, {
   delimiter = ','
 } = {}) {
   const { headers, records } = parseCsv(csvText, delimiter);
+
+  const requestedColumns = [
+    ['metricCol', metricCol],
+    ['passCol', passCol],
+    ['baselineCol', baselineCol]
+  ];
+  const missingColumns = [];
+  for (const [paramName, colName] of requestedColumns) {
+    if (colName === undefined || colName === null || colName === '') continue;
+    if (typeof colName !== 'string' || !headers.includes(colName)) {
+      missingColumns.push({ paramName, colName: String(colName) });
+    }
+  }
+  if (missingColumns.length > 0) {
+    const missingDesc = missingColumns.map((m) => `${m.paramName}="${m.colName}"`).join(', ');
+    const availableDesc = headers.length > 0 ? headers.join(', ') : '(无可用表头)';
+    const err = new Error(`CSV 缺少指定列: ${missingDesc}。可用表头: ${availableDesc}`);
+    err.code = 'CSV_COLUMN_NOT_FOUND';
+    err.missingColumns = missingColumns;
+    err.availableHeaders = headers;
+    throw err;
+  }
+
   const totalRows = records.length;
   const result = {
     totalRows,
@@ -217,7 +240,7 @@ function analyzeBenchmarkCsv(csvText, {
     auditWarnings: []
   };
 
-  const hasPassCol = Boolean(passCol && headers.includes(passCol));
+  const hasPassCol = Boolean(passCol);
   const passSet = hasPassCol ? new Set(passValues.map((x) => String(x).trim().toLowerCase())) : null;
   const rowPassFlags = records.map((r) =>
     hasPassCol ? passSet.has(String(r[passCol] ?? '').trim().toLowerCase()) : true

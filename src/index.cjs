@@ -1,11 +1,19 @@
 'use strict';
-const { sha256Buffer, safeResolveWithin, readBoundedFile, ContentAddressedCache } = require('./cache-store.cjs');
+const {
+  sha256Buffer,
+  safeResolveWithin,
+  readBoundedFile,
+  CACHE_ENTRY_FILENAME_RE,
+  isCacheEntryFilename,
+  ContentAddressedCache
+} = require('./cache-store.cjs');
 const {
   MODEL_PROFILES,
   TokenizerProfileRegistry,
   getModelProfile,
   registerModelProfile,
   listModelProfiles,
+  resolveValidatedMultiplier,
   estimateTokens,
   estimateTokensFromCounts,
   estimateTextCostUsd,
@@ -27,12 +35,15 @@ module.exports = {
   sha256Buffer,
   safeResolveWithin,
   readBoundedFile,
+  CACHE_ENTRY_FILENAME_RE,
+  isCacheEntryFilename,
   ContentAddressedCache,
   MODEL_PROFILES,
   TokenizerProfileRegistry,
   getModelProfile,
   registerModelProfile,
   listModelProfiles,
+  resolveValidatedMultiplier,
   estimateTokens,
   estimateTokensFromCounts,
   estimateTextCostUsd,

@@ -391,7 +391,7 @@ test('R2-VideoBudget: downscales detail and frame count under maxVisionTokens/ma
   assert.equal(detailDownscaled.plannedFrames, 8);
   assert.equal(detailDownscaled.budgetDownscaled, true);
   assert.ok(detailDownscaled.plannedVisionTokens <= 1000);
-  assert.ok(detailDownscaled.ffmpegArgvList[0].includes('scale=min(512\\,iw):-2'));
+  assert.ok(detailDownscaled.ffmpegArgvList[0].includes("scale='min(512,iw)':'min(512,ih)':force_original_aspect_ratio=decrease"));
 
   // 2) Tight budget = 200 tokens -> downscales BOTH detail ('high'->'low') AND maxFrames (8 -> 2 frames = 170 <= 200)
   // Coincident scene(120)+transcript(121) anchor MUST be prioritized over non-coincident earlier timestamp 15!

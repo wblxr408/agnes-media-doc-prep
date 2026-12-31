@@ -277,8 +277,39 @@ function estimateImageVisionCost(width, height, {
   };
 }
 
+const VIDEO_FRAME_BOXES = Object.freeze({
+  high: Object.freeze({ maxWidth: 1024, maxHeight: 512 }),
+  low: Object.freeze({ maxWidth: 512, maxHeight: 512 })
+});
+
+function buildBoundedScaleFilter({ maxWidth, maxHeight }) {
+  return `scale='min(${maxWidth},iw)':'min(${maxHeight},ih)':force_original_aspect_ratio=decrease`;
+}
+
+function calcWorstCaseBoxTokens(maxWidth, maxHeight, vision) {
+  if (vision.mode === 'fixed') {
+    return vision.fixedTokens;
+  }
+  const candidates = [[maxWidth, maxHeight]];
+  if (vision.mode === 'tile' && Number.isFinite(vision.maxShortSide) && vision.maxShortSide > 0) {
+    if (vision.maxShortSide < maxHeight) {
+      candidates.push([maxWidth, vision.maxShortSide]);
+    }
+    if (vision.maxShortSide < maxWidth) {
+      candidates.push([vision.maxShortSide, maxHeight]);
+    }
+  }
+  let worst = 0;
+  for (const [w, h] of candidates) {
+    const tokens = calcProfileImageTokens(w, h, vision).estimatedTokens;
+    if (tokens > worst) worst = tokens;
+  }
+  return worst;
+}
+
 function getVideoFrameTokenCosts(profile) {
   const vision = profile.vision;
+  const highBox = VIDEO_FRAME_BOXES.high;
   if (vision.mode === 'fixed') {
     return {
       naivePerFrame: vision.fixedTokens,
@@ -286,18 +317,8 @@ function getVideoFrameTokenCosts(profile) {
       lowPerFrame: vision.lowDetailTokens
     };
   }
-  if (vision.mode === 'pixel-area') {
-    const naive = calcProfileImageTokens(1024, 768, vision).estimatedTokens;
-    const high = calcProfileImageTokens(1024, 512, vision).estimatedTokens;
-    return {
-      naivePerFrame: naive,
-      highPerFrame: high,
-      lowPerFrame: vision.lowDetailTokens
-    };
-  }
-  // Tile mode: preserves exact 765 (4 tiles at 1024x768) / 425 (2 tiles at 1024x512) / 85 (low) for generic-bpe & openai-o200k
   const naive = calcProfileImageTokens(1024, 768, vision).estimatedTokens;
-  const high = calcProfileImageTokens(1024, 512, vision).estimatedTokens;
+  const high = calcWorstCaseBoxTokens(highBox.maxWidth, highBox.maxHeight, vision);
   return {
     naivePerFrame: naive,
     highPerFrame: high,
@@ -449,7 +470,8 @@ function planVideoKeyframes({
   }
   selected.sort((a, b) => a - b);
 
-  const scaleFilter = effectiveDetail === 'low' ? 'scale=min(512\\,iw):-2' : 'scale=min(1024\\,iw):-2';
+  const frameBox = effectiveDetail === 'low' ? VIDEO_FRAME_BOXES.low : VIDEO_FRAME_BOXES.high;
+  const scaleFilter = buildBoundedScaleFilter(frameBox);
   // Build safe argv arrays (never shell string interpolation!)
   const ffmpegArgvList = selected.map((sec, i) => [
     '-y',

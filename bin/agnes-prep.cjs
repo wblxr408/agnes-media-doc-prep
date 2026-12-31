@@ -6,6 +6,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const {
   readBoundedFile,
+  isCacheEntryFilename,
   listModelProfiles,
   getModelProfile,
   indexDocument,
@@ -445,6 +446,9 @@ function cmdCsv(argv) {
       delimiter
     });
   } catch (err) {
+    if (err && err.code === 'CSV_COLUMN_NOT_FOUND') {
+      throw usageError(err.message, '请检查 --metric / --pass / --baseline 列名是否与 CSV 表头一致');
+    }
     throw ioOrParseError(`CSV 解析失败: ${err.message}`);
   }
 
@@ -646,7 +650,7 @@ function inspectCacheReadOnly(cacheDir) {
   let entries = 0;
   let totalBytes = 0;
   for (const name of fs.readdirSync(resolved)) {
-    if (!name.endsWith('.json')) continue;
+    if (!isCacheEntryFilename(name)) continue;
     const file = path.join(resolved, name);
     try {
       const st = fs.lstatSync(file);

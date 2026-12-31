@@ -6,6 +6,11 @@ const { createHash } = require('node:crypto');
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024; // 20 MiB hard ceiling (A2AB-05)
 const DEFAULT_CACHE_MAX_ENTRIES = 256;
 const DEFAULT_CACHE_MAX_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MiB bounded disk quota
+const CACHE_ENTRY_FILENAME_RE = /^[a-f0-9]{32}\.json$/i;
+
+function isCacheEntryFilename(filename) {
+  return typeof filename === 'string' && CACHE_ENTRY_FILENAME_RE.test(filename);
+}
 
 function sha256Buffer(buf) {
   return createHash('sha256').update(buf).digest('hex');
@@ -58,6 +63,7 @@ class ContentAddressedCache {
     this._misses = 0;
     this._evictions = 0;
     this._accessSeq = 0;
+    this._maxSeenMtimeMs = 0;
     this._accessMap = new Map();
   }
 
@@ -71,7 +77,7 @@ class ContentAddressedCache {
     const names = fs.readdirSync(this.cacheDir);
     const entries = [];
     for (const name of names) {
-      if (!name.endsWith('.json')) continue;
+      if (!isCacheEntryFilename(name)) continue;
       const file = path.join(this.cacheDir, name);
       let st;
       try {
@@ -81,14 +87,31 @@ class ContentAddressedCache {
         throw err;
       }
       if (!st.isFile() || st.isSymbolicLink()) continue;
+      const rec = this._accessMap.get(file);
+      const effectiveMs = rec ? Math.max(st.mtimeMs, rec.effectiveMs) : st.mtimeMs;
+      if (effectiveMs > this._maxSeenMtimeMs) this._maxSeenMtimeMs = effectiveMs;
       entries.push({
         file,
         size: st.size,
         mtimeMs: st.mtimeMs,
-        seq: this._accessMap.get(file) ?? 0
+        effectiveMs,
+        seq: rec ? rec.seq : 0
       });
     }
     return entries;
+  }
+
+  _recordAccess(file) {
+    let fileMtimeMs = 0;
+    try {
+      fileMtimeMs = fs.lstatSync(file).mtimeMs;
+    } catch (_) {
+      // Ignore if vanished
+    }
+    const effectiveMs = Math.max(Date.now(), fileMtimeMs, Math.ceil(this._maxSeenMtimeMs));
+    this._maxSeenMtimeMs = effectiveMs;
+    this._accessMap.set(file, { seq: ++this._accessSeq, effectiveMs });
+    return effectiveMs;
   }
 
   prune({ maxEntries = this.maxEntries, maxTotalBytes = this.maxTotalBytes } = {}) {
@@ -100,11 +123,10 @@ class ContentAddressedCache {
     }
 
     const entries = this._listEntries();
-    // Evict least-recently-used / oldest-mtime entries first
+    // Strict total order: oldest effective timestamp first, then lowest in-process LRU seq
     entries.sort((a, b) => {
-      if (Math.abs(a.mtimeMs - b.mtimeMs) > 2) return a.mtimeMs - b.mtimeMs;
+      if (a.effectiveMs !== b.effectiveMs) return a.effectiveMs - b.effectiveMs;
       if (a.seq !== b.seq) return a.seq - b.seq;
-      if (a.mtimeMs !== b.mtimeMs) return a.mtimeMs - b.mtimeMs;
       return a.file.localeCompare(b.file);
     });
 
@@ -158,13 +180,13 @@ class ContentAddressedCache {
     if (fs.existsSync(file)) {
       try {
         const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-        const now = new Date();
+        const touchMs = this._recordAccess(file);
+        const now = new Date(touchMs);
         try {
           fs.utimesSync(file, now, now);
         } catch (_) {
           // Best-effort LRU mtime update
         }
-        this._accessMap.set(file, ++this._accessSeq);
         this._hits++;
         return { cached: true, contentHash, value };
       } catch (_) {
@@ -183,7 +205,7 @@ class ContentAddressedCache {
       try {
         fs.writeFileSync(tmp, serialized, 'utf8');
         fs.renameSync(tmp, file);
-        this._accessMap.set(file, ++this._accessSeq);
+        this._recordAccess(file);
       } catch (err) {
         try { fs.unlinkSync(tmp); } catch (_) {}
         throw err;
@@ -199,5 +221,7 @@ module.exports = {
   sha256Buffer,
   safeResolveWithin,
   readBoundedFile,
+  CACHE_ENTRY_FILENAME_RE,
+  isCacheEntryFilename,
   ContentAddressedCache
 };

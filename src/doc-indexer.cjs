@@ -5,8 +5,8 @@ const { sha256Buffer, safeResolveWithin } = require('./cache-store.cjs');
 const {
   isCjkCodePoint,
   isCodeSymbolCodePoint,
-  countCharClasses,
   getModelProfile,
+  resolveValidatedMultiplier,
   estimateTokensFromCounts,
   estimateTokens,
   estimateTextCostUsd,
@@ -36,9 +36,7 @@ function truncateToTokenBudget(text, maxTokens, { modelProfile = 'generic-bpe', 
   const profile = getModelProfile(modelProfile);
   const c = profile.coefficients;
   const sameNonCjk = c.latin === c.code && c.latin === c.digit;
-  const mult = calibrator && typeof calibrator.getMultiplier === 'function'
-    ? calibrator.getMultiplier(profile.name)
-    : 1;
+  const mult = resolveValidatedMultiplier(profile.name, calibrator);
 
   let cjk = 0;
   let latin = 0;
@@ -88,30 +86,71 @@ function truncateToTokenBudget(text, maxTokens, { modelProfile = 'generic-bpe', 
     cutIndex--;
   }
 
-  return text.slice(0, cutIndex);
+  let result = text.slice(0, cutIndex);
+  const tokenOpts = { modelProfile: profile, calibrator };
+  while (result.length > 0 && estimateTokens(result, tokenOpts) > maxTokens) {
+    let trimEnd = result.length - 1;
+    if (
+      trimEnd > 0 &&
+      result.charCodeAt(trimEnd) >= 0xdc00 &&
+      result.charCodeAt(trimEnd) <= 0xdfff &&
+      result.charCodeAt(trimEnd - 1) >= 0xd800 &&
+      result.charCodeAt(trimEnd - 1) <= 0xdbff
+    ) {
+      trimEnd--;
+    }
+    if (
+      trimEnd > 0 &&
+      trimEnd < text.length &&
+      text.charCodeAt(trimEnd - 1) === 0x0d &&
+      text.charCodeAt(trimEnd) === 0x0a
+    ) {
+      trimEnd--;
+    }
+    result = result.slice(0, trimEnd);
+  }
+
+  return result;
 }
 
-function splitLinesPreserveEol(str) {
-  const lines = [];
-  let start = 0;
-  for (let i = 0; i < str.length; i++) {
-    const code = str.charCodeAt(i);
-    if (code === 0x0d) {
-      if (i + 1 < str.length && str.charCodeAt(i + 1) === 0x0a) {
-        lines.push({ text: str.slice(start, i), eol: '\r\n' });
-        i++;
-        start = i + 1;
-      } else {
-        lines.push({ text: str.slice(start, i), eol: '\r' });
-        start = i + 1;
-      }
-    } else if (code === 0x0a) {
-      lines.push({ text: str.slice(start, i), eol: '\n' });
-      start = i + 1;
+function scanRangeCharClassesAndUtf8Bytes(str, start, end, counts) {
+  let utf8Bytes = 0;
+  for (let i = start; i < end; ) {
+    const cp = str.codePointAt(i);
+    if (isCjkCodePoint(cp)) {
+      counts.cjk++;
+    } else if (cp >= 0x30 && cp <= 0x39) {
+      counts.digit++;
+    } else if (isCodeSymbolCodePoint(cp)) {
+      counts.code++;
+    } else {
+      counts.latin++;
+    }
+    if (cp <= 0x7f) {
+      utf8Bytes += 1;
+      i += 1;
+    } else if (cp <= 0x7ff) {
+      utf8Bytes += 2;
+      i += 1;
+    } else if (cp <= 0xffff) {
+      utf8Bytes += 3;
+      i += 1;
+    } else {
+      utf8Bytes += 4;
+      i += 2;
     }
   }
-  lines.push({ text: str.slice(start), eol: '' });
-  return lines;
+  return utf8Bytes;
+}
+
+function hasNonWhitespaceInRange(str, start, end) {
+  for (let i = start; i < end; i++) {
+    const ch = str.charCodeAt(i);
+    if (ch !== 0x20 && ch !== 0x09 && ch !== 0x0b && ch !== 0x0c && ch !== 0xa0 && ch !== 0xfeff) {
+      if (!/\s/.test(str[i])) return true;
+    }
+  }
+  return false;
 }
 
 function createSectionAccumulator() {
@@ -150,13 +189,13 @@ function indexDocument(rawText, {
   const profile = getModelProfile(modelProfile);
   const fullBuf = Buffer.isBuffer(rawText) ? rawText : Buffer.from(String(rawText || ''), 'utf8');
   const raw = Buffer.isBuffer(rawText) ? rawText.toString('utf8') : String(rawText || '');
-  const lines = splitLinesPreserveEol(raw);
+  const rawLen = raw.length;
 
   const sections = [];
   const totalCounts = { cjk: 0, latin: 0, code: 0, digit: 0 };
   let cur = null;
   let byteCursor = 0;
-  let activeFence = null; // { char: '`' | '~', len: number }
+  let activeFence = null; // { char: '`' | '~', charCode: number, len: number, closeRe: RegExp }
 
   const flush = (endLine, endByte) => {
     if (!cur) return;
@@ -183,65 +222,113 @@ function indexDocument(rawText, {
   };
 
   const lineCounts = { cjk: 0, latin: 0, code: 0, digit: 0 };
+  let pos = 0;
+  let lineIndex = 0;
+  let done = false;
 
-  for (let i = 0; i < lines.length; i++) {
-    const { text: line, eol } = lines[i];
-    const lineBytes = Buffer.byteLength(line, 'utf8') + Buffer.byteLength(eol, 'utf8');
-    const matchLine = i === 0 && line.startsWith('\uFEFF') ? line.slice(1) : line;
+  // Streaming O(1)-auxiliary-memory line cursor over raw (no lines[] array materialization)
+  while (!done) {
+    let lineEnd = pos;
+    while (lineEnd < rawLen) {
+      const ch = raw.charCodeAt(lineEnd);
+      if (ch === 0x0d || ch === 0x0a) break;
+      lineEnd++;
+    }
 
-    // Count exact characters for full-doc single-pass token estimation
+    let nextPos = lineEnd;
+    if (lineEnd < rawLen) {
+      if (raw.charCodeAt(lineEnd) === 0x0d) {
+        nextPos = lineEnd + 1 < rawLen && raw.charCodeAt(lineEnd + 1) === 0x0a ? lineEnd + 2 : lineEnd + 1;
+      } else {
+        nextPos = lineEnd + 1;
+      }
+    } else {
+      done = true;
+    }
+
+    const lineChars = nextPos - pos;
+    const matchStart = lineIndex === 0 && pos < lineEnd && raw.charCodeAt(pos) === 0xfeff ? pos + 1 : pos;
+
+    // Single-pass exact char-class count + UTF-8 byte length across [pos, nextPos)
     lineCounts.cjk = 0;
     lineCounts.latin = 0;
     lineCounts.code = 0;
     lineCounts.digit = 0;
-    countCharClasses(line, lineCounts);
-    if (eol) countCharClasses(eol, lineCounts);
+    const lineBytes = scanRangeCharClassesAndUtf8Bytes(raw, pos, nextPos, lineCounts);
     totalCounts.cjk += lineCounts.cjk;
     totalCounts.latin += lineCounts.latin;
     totalCounts.code += lineCounts.code;
     totalCounts.digit += lineCounts.digit;
+
+    let lead = matchStart;
+    const maxLead = Math.min(lineEnd, matchStart + 3);
+    while (lead < maxLead && raw.charCodeAt(lead) === 0x20) lead++;
+    const firstCh = lead < lineEnd ? raw.charCodeAt(lead) : -1;
+
+    let cachedMatchLine = null;
+    const getMatchLine = () => {
+      if (cachedMatchLine === null) {
+        cachedMatchLine = raw.slice(matchStart, lineEnd);
+      }
+      return cachedMatchLine;
+    };
 
     let isFencedLine = false;
     let openedFence = false;
 
     if (activeFence) {
       isFencedLine = true;
-      const closeRe = activeFence.char === '`' ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/;
-      const closeMatch = matchLine.match(closeRe);
-      if (closeMatch && closeMatch[1].length >= activeFence.len) {
-        activeFence = null;
+      if (firstCh === activeFence.charCode) {
+        const closeMatch = getMatchLine().match(activeFence.closeRe);
+        if (closeMatch && closeMatch[1].length >= activeFence.len) {
+          activeFence = null;
+        }
       }
     } else {
-      const openFence = matchLine.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-      if (openFence && (openFence[1][0] === '~' || !openFence[2].includes('`'))) {
-        if (!cur) {
-          cur = {
-            level: 0,
-            heading: '(导语/前置内容)',
-            lineStart: i + 1,
-            byteStart: byteCursor,
-            acc: createSectionAccumulator()
+      if (firstCh === 0x60 || firstCh === 0x7e) {
+        const openFence = getMatchLine().match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+        if (openFence && (openFence[1][0] === '~' || !openFence[2].includes('`'))) {
+          if (!cur) {
+            cur = {
+              level: 0,
+              heading: '(导语/前置内容)',
+              lineStart: lineIndex + 1,
+              byteStart: byteCursor,
+              acc: createSectionAccumulator()
+            };
+          }
+          const fenceChar = openFence[1][0];
+          activeFence = {
+            char: fenceChar,
+            charCode: fenceChar.charCodeAt(0),
+            len: openFence[1].length,
+            closeRe: fenceChar === '`' ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/
           };
+          isFencedLine = true;
+          openedFence = true;
         }
-        activeFence = { char: openFence[1][0], len: openFence[1].length };
-        isFencedLine = true;
-        openedFence = true;
-      } else {
-        const hMatch = matchLine.match(/^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/);
-        if (hMatch) {
-          flush(i, byteCursor);
-          cur = {
-            level: hMatch[1].length,
-            heading: hMatch[2],
-            lineStart: i + 1,
-            byteStart: byteCursor,
-            acc: createSectionAccumulator()
-          };
-        } else if (!cur && matchLine.trim()) {
+      }
+      if (!openedFence) {
+        let matchedHeading = false;
+        if (firstCh === 0x23) {
+          const hMatch = getMatchLine().match(/^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/);
+          if (hMatch) {
+            flush(lineIndex, byteCursor);
+            cur = {
+              level: hMatch[1].length,
+              heading: hMatch[2],
+              lineStart: lineIndex + 1,
+              byteStart: byteCursor,
+              acc: createSectionAccumulator()
+            };
+            matchedHeading = true;
+          }
+        }
+        if (!matchedHeading && !cur && hasNonWhitespaceInRange(raw, matchStart, lineEnd)) {
           cur = {
             level: 0,
             heading: '(导语/前置内容)',
-            lineStart: i + 1,
+            lineStart: lineIndex + 1,
             byteStart: byteCursor,
             acc: createSectionAccumulator()
           };
@@ -255,20 +342,31 @@ function indexDocument(rawText, {
       acc.counts.latin += lineCounts.latin;
       acc.counts.code += lineCounts.code;
       acc.counts.digit += lineCounts.digit;
-      acc.chars += line.length + eol.length;
+      acc.chars += lineChars;
       acc.lineCount += 1;
       if (openedFence) acc.codeBlocks += 1;
       if (isFencedLine) {
-        acc.fencedChars += line.length + eol.length;
+        acc.fencedChars += lineChars;
       } else {
-        if (lineCounts.code > 0 && isMarkdownTableDataRow(matchLine)) acc.tableRows += 1;
-        if (lineCounts.digit > 0) acc.numericTokens += countNumericTokensInLine(matchLine);
+        if (lineCounts.code > 0) {
+          const pipeIdx = raw.indexOf('|', matchStart);
+          if (pipeIdx !== -1 && pipeIdx < lineEnd && isMarkdownTableDataRow(getMatchLine())) {
+            acc.tableRows += 1;
+          }
+        }
+        if (lineCounts.digit > 0) {
+          acc.numericTokens += countNumericTokensInLine(getMatchLine());
+        }
       }
     }
 
     byteCursor += lineBytes;
+    lineIndex++;
+    pos = nextPos;
   }
-  flush(lines.length, fullBuf.length);
+
+  const totalLines = lineIndex;
+  flush(totalLines, fullBuf.length);
 
   // Finalize per-section content density profiles in O(sectionCount)
   for (let idx = 0; idx < sections.length; idx++) {
@@ -288,7 +386,7 @@ function indexDocument(rawText, {
     modelProfile: profile.name,
     contentHash: sha256Buffer(fullBuf),
     totalBytes: fullBuf.length,
-    totalLines: lines.length,
+    totalLines,
     totalEstimatedTokens: totalTokens,
     estimatedFullDocCostUsd: estimateTextCostUsd(totalTokens, profile, 'input'),
     sectionCount: sections.length,
@@ -436,25 +534,23 @@ function sliceDocument(rawText, index, options = {}) {
     return fullBuf.subarray(s.byteStart, s.byteEnd).toString('utf8');
   };
 
+  const tokenOpts = { modelProfile: profile, calibrator };
+
   const getSectionTokens = (s) => {
     if (s.profile && s.profile.counts) {
-      return estimateTokensFromCounts(s.profile.counts, { modelProfile: profile, calibrator });
+      return estimateTokensFromCounts(s.profile.counts, tokenOpts);
     }
-    const mult = calibrator && typeof calibrator.getMultiplier === 'function'
-      ? calibrator.getMultiplier(profile.name)
-      : 1;
+    const mult = resolveValidatedMultiplier(profile.name, calibrator);
     if (Number.isFinite(s.estimatedTokens) && profile.name === (index?.modelProfile || 'generic-bpe') && mult === 1) {
       return s.estimatedTokens;
     }
-    return estimateTokens(decodeSection(s), { modelProfile: profile, calibrator });
+    return estimateTokens(decodeSection(s), tokenOpts);
   };
 
   const decodeSectionWindow = (s, remainingTokens) => {
     if (decodedCache.has(s.sectionId)) return decodedCache.get(s.sectionId);
     const c = profile.coefficients;
-    const mult = calibrator && typeof calibrator.getMultiplier === 'function'
-      ? calibrator.getMultiplier(profile.name)
-      : 1;
+    const mult = resolveValidatedMultiplier(profile.name, calibrator);
     const minCoeff = Math.max(0.05, Math.min(c.cjk, c.latin, c.code, c.digit) * mult);
     const maxWindowBytes = (Math.floor(remainingTokens / minCoeff) + 4) * 4;
     if (s.byteEnd - s.byteStart <= maxWindowBytes) {
@@ -465,6 +561,41 @@ function sliceDocument(rawText, index, options = {}) {
       winEnd--;
     }
     return fullBuf.subarray(s.byteStart, winEnd).toString('utf8');
+  };
+
+  const acceptVerifiedSlice = (s, candidateContent, capTokens, remainingBudget, {
+    score = null,
+    includeScore = false,
+    wasTruncated = false
+  } = {}) => {
+    const hardCap = Math.min(capTokens, remainingBudget);
+    if (hardCap <= 0 || !candidateContent) return null;
+
+    let finalContent = candidateContent;
+    let finalTruncated = wasTruncated;
+    let finalTokens = estimateTokens(finalContent, tokenOpts);
+
+    if (finalTokens > hardCap) {
+      finalContent = truncateToTokenBudget(finalContent, hardCap, tokenOpts);
+      finalTruncated = true;
+      finalTokens = finalContent.length > 0 ? estimateTokens(finalContent, tokenOpts) : 0;
+    }
+
+    if (!finalContent.length || finalTokens > hardCap) {
+      return null;
+    }
+
+    const sliceObj = {
+      sectionId: s.sectionId,
+      heading: s.heading,
+      byteStart: s.byteStart,
+      byteEnd: finalTruncated ? s.byteStart + Buffer.byteLength(finalContent, 'utf8') : s.byteEnd,
+      estimatedTokens: finalTokens,
+      content: finalContent
+    };
+    if (includeScore) sliceObj.score = score;
+    if (finalTruncated) sliceObj.truncated = true;
+    return sliceObj;
   };
 
   const picked = [];
@@ -505,32 +636,29 @@ function sliceDocument(rawText, index, options = {}) {
 
       if (sectionTokens <= proportionalCap) {
         const content = decodeSection(s);
-        picked.push({
-          sectionId: s.sectionId,
-          heading: s.heading,
-          byteStart: s.byteStart,
-          byteEnd: s.byteEnd,
-          estimatedTokens: sectionTokens,
+        const accepted = acceptVerifiedSlice(s, content, proportionalCap, remainingBudget, {
           score,
-          content
+          includeScore: true,
+          wasTruncated: false
         });
-        usedTokens += sectionTokens;
+        if (accepted) {
+          picked.push(accepted);
+          usedTokens += accepted.estimatedTokens;
+          if (accepted.truncated) truncated = true;
+        } else {
+          truncated = true;
+        }
       } else {
         const content = decodeSectionWindow(s, proportionalCap);
-        const trimmed = truncateToTokenBudget(content, proportionalCap, { modelProfile: profile, calibrator });
-        if (trimmed.length > 0) {
-          const trimmedTokens = estimateTokens(trimmed, { modelProfile: profile, calibrator });
-          picked.push({
-            sectionId: s.sectionId,
-            heading: s.heading,
-            byteStart: s.byteStart,
-            byteEnd: s.byteStart + Buffer.byteLength(trimmed, 'utf8'),
-            estimatedTokens: trimmedTokens,
-            score,
-            content: trimmed,
-            truncated: true
-          });
-          usedTokens += trimmedTokens;
+        const trimmed = truncateToTokenBudget(content, proportionalCap, tokenOpts);
+        const accepted = acceptVerifiedSlice(s, trimmed, proportionalCap, remainingBudget, {
+          score,
+          includeScore: true,
+          wasTruncated: true
+        });
+        if (accepted) {
+          picked.push(accepted);
+          usedTokens += accepted.estimatedTokens;
         }
         truncated = true;
       }
@@ -539,7 +667,8 @@ function sliceDocument(rawText, index, options = {}) {
   } else {
     for (let i = 0; i < rankedCandidates.length; i++) {
       const { section: s, score } = rankedCandidates[i];
-      if (usedTokens >= effectiveMaxTokens) {
+      const remainingBudget = effectiveMaxTokens - usedTokens;
+      if (remainingBudget <= 0) {
         truncated = true;
         break;
       }
@@ -547,62 +676,53 @@ function sliceDocument(rawText, index, options = {}) {
       const sectionTokens = getSectionTokens(s);
 
       // Pre-check token budget BEFORE decoding section bytes to UTF-8
-      if (usedTokens + sectionTokens <= effectiveMaxTokens) {
+      if (sectionTokens <= remainingBudget) {
         const content = decodeSection(s);
-        const sliceObj = {
-          sectionId: s.sectionId,
-          heading: s.heading,
-          byteStart: s.byteStart,
-          byteEnd: s.byteEnd,
-          estimatedTokens: sectionTokens,
-          content
-        };
-        if (isQueryMode) sliceObj.score = score;
-        picked.push(sliceObj);
-        usedTokens += sectionTokens;
+        const accepted = acceptVerifiedSlice(s, content, remainingBudget, remainingBudget, {
+          score,
+          includeScore: isQueryMode,
+          wasTruncated: false
+        });
+        if (accepted) {
+          picked.push(accepted);
+          usedTokens += accepted.estimatedTokens;
+          if (accepted.truncated) {
+            truncated = true;
+            break;
+          }
+        } else {
+          truncated = true;
+        }
       } else if (picked.length === 0) {
-        const remaining = effectiveMaxTokens - usedTokens;
-        const content = decodeSectionWindow(s, remaining);
-        const trimmed = truncateToTokenBudget(content, remaining, { modelProfile: profile, calibrator });
-        if (trimmed.length > 0) {
-          const trimmedTokens = estimateTokens(trimmed, { modelProfile: profile, calibrator });
-          const sliceObj = {
-            sectionId: s.sectionId,
-            heading: s.heading,
-            byteStart: s.byteStart,
-            byteEnd: s.byteStart + Buffer.byteLength(trimmed, 'utf8'),
-            estimatedTokens: trimmedTokens,
-            content: trimmed,
-            truncated: true
-          };
-          if (isQueryMode) sliceObj.score = score;
-          picked.push(sliceObj);
-          usedTokens += trimmedTokens;
+        const content = decodeSectionWindow(s, remainingBudget);
+        const trimmed = truncateToTokenBudget(content, remainingBudget, tokenOpts);
+        const accepted = acceptVerifiedSlice(s, trimmed, remainingBudget, remainingBudget, {
+          score,
+          includeScore: isQueryMode,
+          wasTruncated: true
+        });
+        if (accepted) {
+          picked.push(accepted);
+          usedTokens += accepted.estimatedTokens;
         }
         truncated = true;
         break;
-      } else if (isQueryMode && effectiveMaxTokens - usedTokens >= 40) {
+      } else if (isQueryMode && remainingBudget >= 40) {
         // Check if another subsequent high-scoring candidate fits whole; if not, allocate remaining budget to this higher-ranked match
-        const remaining = effectiveMaxTokens - usedTokens;
         const hasFittingPeer = rankedCandidates
           .slice(i + 1)
-          .some((peer) => peer.score >= score * 0.7 && getSectionTokens(peer.section) <= remaining);
+          .some((peer) => peer.score >= score * 0.7 && getSectionTokens(peer.section) <= remainingBudget);
         if (!hasFittingPeer) {
-          const content = decodeSectionWindow(s, remaining);
-          const trimmed = truncateToTokenBudget(content, remaining, { modelProfile: profile, calibrator });
-          if (trimmed.length > 0) {
-            const trimmedTokens = estimateTokens(trimmed, { modelProfile: profile, calibrator });
-            picked.push({
-              sectionId: s.sectionId,
-              heading: s.heading,
-              byteStart: s.byteStart,
-              byteEnd: s.byteStart + Buffer.byteLength(trimmed, 'utf8'),
-              estimatedTokens: trimmedTokens,
-              score,
-              content: trimmed,
-              truncated: true
-            });
-            usedTokens += trimmedTokens;
+          const content = decodeSectionWindow(s, remainingBudget);
+          const trimmed = truncateToTokenBudget(content, remainingBudget, tokenOpts);
+          const accepted = acceptVerifiedSlice(s, trimmed, remainingBudget, remainingBudget, {
+            score,
+            includeScore: true,
+            wasTruncated: true
+          });
+          if (accepted) {
+            picked.push(accepted);
+            usedTokens += accepted.estimatedTokens;
           }
           truncated = true;
           break;

@@ -6,6 +6,14 @@ const DEFAULT_CALIBRATOR_ALPHA = 0.25;
 const DEFAULT_MIN_MULTIPLIER = 0.5;
 const DEFAULT_MAX_MULTIPLIER = 2.0;
 const DEFAULT_MAX_HISTORY = 64;
+const DEFAULT_LOCK_TIMEOUT_MS = 5000;
+const DEFAULT_LOCK_STALE_MS = 30000;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+}
 
 function isCjkCodePoint(cp) {
   return (
@@ -51,10 +59,12 @@ function isCodeSymbolCodePoint(cp) {
 /**
  * Single-pass O(N) character class counter (UTF-16 surrogate-pair safe).
  */
-function countCharClasses(text, target = null) {
+function countCharClasses(text, target = null, start = 0, end = undefined) {
   const s = String(text || '');
   const counts = target || { cjk: 0, latin: 0, code: 0, digit: 0 };
-  for (let i = 0; i < s.length; ) {
+  const lo = Math.max(0, start | 0);
+  const hi = end === undefined ? s.length : Math.min(s.length, end | 0);
+  for (let i = lo; i < hi; ) {
     const cp = s.codePointAt(i);
     if (isCjkCodePoint(cp)) {
       counts.cjk++;
@@ -314,13 +324,28 @@ function listModelProfiles() {
   return defaultRegistry.list();
 }
 
-function resolveCalibratorMultiplier(calibrator, profileName) {
-  if (!calibrator) return 1;
-  if (typeof calibrator.getMultiplier === 'function') {
-    const mult = calibrator.getMultiplier(profileName);
-    if (typeof mult === 'number' && Number.isFinite(mult) && mult > 0) return mult;
+/**
+ * Shared validated calibrator multiplier resolver.
+ * Guarantees a finite positive multiplier strictly clamped to [0.5, 2.0],
+ * safely defaulting to 1.0 on missing or corrupted calibrator output.
+ */
+function resolveValidatedMultiplier(profileName, calibrator) {
+  if (!calibrator || typeof calibrator.getMultiplier !== 'function') {
+    return 1.0;
   }
-  return 1;
+  const key = typeof profileName === 'string'
+    ? profileName
+    : (profileName && typeof profileName.name === 'string' ? profileName.name : 'generic-bpe');
+  let raw;
+  try {
+    raw = calibrator.getMultiplier(key);
+  } catch (_) {
+    return 1.0;
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return 1.0;
+  }
+  return clamp(raw, DEFAULT_MIN_MULTIPLIER, DEFAULT_MAX_MULTIPLIER);
 }
 
 /**
@@ -343,7 +368,7 @@ function estimateTokensFromCounts(counts, options = {}) {
   } else {
     raw = cjk * c.cjk + latin * c.latin + code * c.code + digit * c.digit;
   }
-  const mult = resolveCalibratorMultiplier(opts.calibrator, profile.name);
+  const mult = resolveValidatedMultiplier(profile.name, opts.calibrator);
   return Math.ceil(raw * mult);
 }
 
@@ -387,7 +412,7 @@ function clamp(v, lo, hi) {
 /**
  * Runtime EWMA Tokenizer Feedback Calibrator.
  * Smoothly converges a clamped per-profile multiplier ([0.5, 2.0]) onto live API billing counts,
- * with optional atomic JSON persistence.
+ * with cross-process lockfile-serialized reload -> update -> atomic temp-rename persistence.
  */
 class TokenizerCalibrator {
   constructor({
@@ -396,7 +421,9 @@ class TokenizerCalibrator {
     maxMultiplier = DEFAULT_MAX_MULTIPLIER,
     maxHistory = DEFAULT_MAX_HISTORY,
     statePath = null,
-    autoPersist = Boolean(statePath)
+    autoPersist = Boolean(statePath),
+    lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+    lockStaleMs = DEFAULT_LOCK_STALE_MS
   } = {}) {
     if (typeof alpha !== 'number' || !Number.isFinite(alpha) || alpha <= 0 || alpha > 1) {
       throw new Error('alpha 必须在 (0, 1] 范围内');
@@ -410,12 +437,16 @@ class TokenizerCalibrator {
     if (!Number.isInteger(maxHistory) || maxHistory <= 0) {
       throw new Error('maxHistory 必须是正整数');
     }
+    validateFinitePositive(lockTimeoutMs, 'lockTimeoutMs');
+    validateFinitePositive(lockStaleMs, 'lockStaleMs');
     this.alpha = alpha;
     this.minMultiplier = minMultiplier;
     this.maxMultiplier = maxMultiplier;
     this.maxHistory = maxHistory;
     this.statePath = statePath ? path.resolve(statePath) : null;
     this.autoPersist = Boolean(autoPersist && this.statePath);
+    this.lockTimeoutMs = lockTimeoutMs;
+    this.lockStaleMs = lockStaleMs;
     this._seq = 0;
     this._profiles = new Map();
 
@@ -446,7 +477,10 @@ class TokenizerCalibrator {
   getMultiplier(profileName) {
     if (typeof profileName !== 'string' || !profileName.trim()) return 1.0;
     const entry = this._profiles.get(profileName.trim());
-    return entry ? entry.multiplier : 1.0;
+    if (!entry || typeof entry.multiplier !== 'number' || !Number.isFinite(entry.multiplier) || entry.multiplier <= 0) {
+      return 1.0;
+    }
+    return clamp(entry.multiplier, this.minMultiplier, this.maxMultiplier);
   }
 
   apply(profileName, baseTokens) {
@@ -454,15 +488,12 @@ class TokenizerCalibrator {
       throw new Error('baseTokens 必须是非负有限数值');
     }
     if (baseTokens === 0) return 0;
-    return Math.ceil(baseTokens * this.getMultiplier(profileName));
+    return Math.ceil(baseTokens * resolveValidatedMultiplier(profileName, this));
   }
 
-  recordObservation(profileName, { estimatedTokens, actualTokens, calibrated = false } = {}) {
-    validateFinitePositive(estimatedTokens, 'estimatedTokens');
-    validateFinitePositive(actualTokens, 'actualTokens');
-
+  _applyObservationInMemory(profileName, { estimatedTokens, actualTokens, calibrated = false }) {
     const entry = this._ensureEntry(profileName);
-    const previousMultiplier = entry.multiplier;
+    const previousMultiplier = this.getMultiplier(entry.profileName);
     const rawRatio = calibrated
       ? (actualTokens / estimatedTokens) * previousMultiplier
       : actualTokens / estimatedTokens;
@@ -492,10 +523,6 @@ class TokenizerCalibrator {
       entry.history.splice(0, entry.history.length - this.maxHistory);
     }
 
-    if (this.autoPersist && this.statePath) {
-      this.save(this.statePath);
-    }
-
     return {
       profileName: entry.profileName,
       previousMultiplier,
@@ -504,6 +531,35 @@ class TokenizerCalibrator {
       clampedRatio: Number(clampedRatio.toFixed(6)),
       observations: entry.observations
     };
+  }
+
+  recordObservation(profileName, { estimatedTokens, actualTokens, calibrated = false } = {}) {
+    if (typeof profileName !== 'string' || !profileName.trim()) {
+      throw new Error('profileName 必须是非空字符串');
+    }
+    validateFinitePositive(estimatedTokens, 'estimatedTokens');
+    validateFinitePositive(actualTokens, 'actualTokens');
+
+    if (this.autoPersist && this.statePath) {
+      return this._withLock(this.statePath, () => {
+        if (fs.existsSync(this.statePath)) {
+          this._loadUnlocked(this.statePath);
+        }
+        const update = this._applyObservationInMemory(profileName, {
+          estimatedTokens,
+          actualTokens,
+          calibrated
+        });
+        this._saveUnlocked(this.statePath);
+        return update;
+      });
+    }
+
+    return this._applyObservationInMemory(profileName, {
+      estimatedTokens,
+      actualTokens,
+      calibrated
+    });
   }
 
   getStats(profileName = null) {
@@ -541,13 +597,25 @@ class TokenizerCalibrator {
   }
 
   reset(profileName = null) {
+    if (this.autoPersist && this.statePath) {
+      this._withLock(this.statePath, () => {
+        if (profileName != null && fs.existsSync(this.statePath)) {
+          this._loadUnlocked(this.statePath);
+        }
+        if (profileName == null) {
+          this._profiles.clear();
+        } else {
+          this._profiles.delete(String(profileName).trim());
+        }
+        this._saveUnlocked(this.statePath);
+      });
+      return;
+    }
+
     if (profileName == null) {
       this._profiles.clear();
     } else {
       this._profiles.delete(String(profileName).trim());
-    }
-    if (this.autoPersist && this.statePath) {
-      this.save(this.statePath);
     }
   }
 
@@ -562,17 +630,123 @@ class TokenizerCalibrator {
     };
   }
 
-  save(targetPath = this.statePath) {
-    if (!targetPath) {
-      throw new Error('未指定校准器持久化文件路径');
-    }
+  _withLock(targetPath, fn) {
     const resolved = path.resolve(targetPath);
+    const lockPath = `${resolved}.lock`;
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+
+    const deadline = Date.now() + this.lockTimeoutMs;
+    const lockToken = `${process.pid}-${Date.now()}-${++this._seq}-${Math.random().toString(36).slice(2, 10)}`;
+    let acquired = false;
+    let attempt = 0;
+
+    let permErrorStreak = 0;
+
+    while (!acquired) {
+      try {
+        const fd = fs.openSync(lockPath, 'wx');
+        try {
+          fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() }));
+        } finally {
+          fs.closeSync(fd);
+        }
+        acquired = true;
+        break;
+      } catch (err) {
+        if (!err || (err.code !== 'EEXIST' && err.code !== 'EPERM' && err.code !== 'EACCES')) {
+          throw err;
+        }
+
+        if (Date.now() >= deadline) {
+          throw new Error(`无法获取校准器锁文件 (${lockPath})：等待超时 (${this.lockTimeoutMs}ms)`);
+        }
+
+        // Check and recover stale lockfile left behind by a crashed process
+        let lockExists = true;
+        try {
+          const st = fs.lstatSync(lockPath);
+          permErrorStreak = 0;
+          if (Date.now() - st.mtimeMs >= this.lockStaleMs) {
+            const staleTombstone = `${lockPath}.stale.${process.pid}.${Date.now()}.${++this._seq}`;
+            try {
+              fs.renameSync(lockPath, staleTombstone);
+              try { fs.unlinkSync(staleTombstone); } catch (_) {}
+            } catch (renameErr) {
+              if (renameErr && renameErr.code !== 'ENOENT') {
+                try { fs.unlinkSync(lockPath); } catch (_) {}
+              }
+            }
+            continue;
+          }
+        } catch (statErr) {
+          if (statErr && statErr.code === 'ENOENT') {
+            lockExists = false;
+            if (err.code === 'EPERM' || err.code === 'EACCES') {
+              permErrorStreak++;
+              if (permErrorStreak >= 4) throw err;
+            }
+          }
+        }
+
+        attempt++;
+        const delayMs = lockExists
+          ? Math.min(25, 4 + Math.floor(Math.random() * 8) + Math.min(10, attempt))
+          : 5;
+        sleepSync(delayMs);
+      }
+    }
+
+    try {
+      return fn();
+    } finally {
+      if (acquired) {
+        let ownsLock = true;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+          if (parsed && parsed.token && parsed.token !== lockToken) {
+            ownsLock = false;
+          }
+        } catch (_) {
+          // Best-effort ownership check
+        }
+        if (ownsLock) {
+          for (let r = 0; r < 4; r++) {
+            try {
+              fs.unlinkSync(lockPath);
+              break;
+            } catch (unlinkErr) {
+              if (unlinkErr && unlinkErr.code === 'ENOENT') break;
+              if (r < 3) sleepSync(5);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  _saveUnlocked(resolved) {
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
     const payload = JSON.stringify(this.toJSON(), null, 2);
     const tmp = `${resolved}.${process.pid}.${Date.now()}.${++this._seq}.tmp`;
     try {
       fs.writeFileSync(tmp, payload, 'utf8');
-      fs.renameSync(tmp, resolved);
+      let renamed = false;
+      let lastErr = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          fs.renameSync(tmp, resolved);
+          renamed = true;
+          break;
+        } catch (renameErr) {
+          lastErr = renameErr;
+          if (renameErr && (renameErr.code === 'EPERM' || renameErr.code === 'EACCES' || renameErr.code === 'EBUSY')) {
+            sleepSync(5 * (attempt + 1));
+            continue;
+          }
+          throw renameErr;
+        }
+      }
+      if (!renamed && lastErr) throw lastErr;
     } catch (err) {
       try { fs.unlinkSync(tmp); } catch (_) {}
       throw err;
@@ -580,12 +754,20 @@ class TokenizerCalibrator {
     return resolved;
   }
 
-  load(sourcePath = this.statePath) {
-    if (!sourcePath) {
-      throw new Error('未指定校准器状态文件路径');
+  _loadUnlocked(resolved) {
+    let raw;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        raw = fs.readFileSync(resolved, 'utf8');
+        break;
+      } catch (readErr) {
+        if (readErr && (readErr.code === 'EPERM' || readErr.code === 'EACCES' || readErr.code === 'EBUSY') && attempt < 5) {
+          sleepSync(5 * (attempt + 1));
+          continue;
+        }
+        throw readErr;
+      }
     }
-    const resolved = path.resolve(sourcePath);
-    const raw = fs.readFileSync(resolved, 'utf8');
     const data = JSON.parse(raw);
     if (!data || typeof data !== 'object' || typeof data.profiles !== 'object') {
       throw new Error('校准器状态文件格式无效');
@@ -593,7 +775,7 @@ class TokenizerCalibrator {
     this._profiles.clear();
     for (const [key, item] of Object.entries(data.profiles)) {
       if (!item || typeof item !== 'object') continue;
-      const mult = typeof item.multiplier === 'number' && Number.isFinite(item.multiplier)
+      const mult = typeof item.multiplier === 'number' && Number.isFinite(item.multiplier) && item.multiplier > 0
         ? clamp(item.multiplier, this.minMultiplier, this.maxMultiplier)
         : 1.0;
       const obs = Number.isInteger(item.observations) && item.observations >= 0 ? item.observations : 0;
@@ -610,6 +792,22 @@ class TokenizerCalibrator {
     }
     return this;
   }
+
+  save(targetPath = this.statePath) {
+    if (!targetPath) {
+      throw new Error('未指定校准器持久化文件路径');
+    }
+    const resolved = path.resolve(targetPath);
+    return this._withLock(resolved, () => this._saveUnlocked(resolved));
+  }
+
+  load(sourcePath = this.statePath) {
+    if (!sourcePath) {
+      throw new Error('未指定校准器状态文件路径');
+    }
+    const resolved = path.resolve(sourcePath);
+    return this._loadUnlocked(resolved);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -619,6 +817,7 @@ class TokenizerCalibrator {
 const METRIC_PATTERNS = [
   { re: /\d+\s*\/\s*\d+/g, label: 'fraction', baseWeight: 2.2, extraWeight: 0.6 },
   { re: /\d+(?:\.\d+)?\s*%/g, label: 'percentage', baseWeight: 2.2, extraWeight: 0.6 },
+  { re: /(?<![a-zA-Z0-9_.])\d+\.\d+(?!\.\d)/g, label: 'decimal', baseWeight: 1.6, extraWeight: 0.5 },
   { re: /\b(?:p50|p90|p95|p99|latency|throughput|qps|rps|fps|benchmark|benchmarks|metric|metrics|table|csv|pass\s*rate|accuracy|recall|f1|delta|baseline|cost|usd|score|ratio|mean|median|tokens?)\b/gi, label: 'metric-keyword', baseWeight: 1.5, extraWeight: 0.65 },
   { re: /指标|数据|通过率|均值|中位数|百分点|对比|评测|回放|基准|延迟|耗时|成本|表格|比例|分数|统计|吞吐/g, label: 'metric-cjk', baseWeight: 1.5, extraWeight: 0.65 }
 ];
@@ -626,7 +825,7 @@ const METRIC_PATTERNS = [
 const CODE_PATTERNS = [
   { re: /\b[a-z][a-z0-9]*[A-Z][a-zA-Z0-9]*\b/g, label: 'camelCase', baseWeight: 2.0, extraWeight: 0.6 },
   { re: /\b[a-zA-Z][a-zA-Z0-9]*_[a-zA-Z0-9_]+\b/g, label: 'snake_case', baseWeight: 2.0, extraWeight: 0.6 },
-  { re: /(?:\.[a-z0-9]{1,5}\b|\(\)|=>|::|--[a-z0-9-]+|`[^`]+`)/gi, label: 'code-syntax', baseWeight: 2.0, extraWeight: 0.6 },
+  { re: /(?:\.[a-z][a-z0-9]{0,4}\b|\(\)|=>|::|--[a-z0-9-]+|`[^`]+`)/gi, label: 'code-syntax', baseWeight: 2.0, extraWeight: 0.6 },
   { re: /\b(?:api|function|func|method|class|interface|schema|config|configure|configuration|implementation|impl|code|snippet|cli|flag|flags|export|import|module|endpoint|payload|argv|regex|script|bug|stack|error|exception)\b/gi, label: 'code-keyword', baseWeight: 1.5, extraWeight: 0.65 },
   { re: /代码|函数|接口|配置|实现|方法|参数|源码|脚本|命令|报错|调用|示例|签名|模块/g, label: 'code-cjk', baseWeight: 1.5, extraWeight: 0.65 }
 ];
@@ -828,35 +1027,90 @@ function analyzeDocumentProfile(indexOrRawText) {
     };
   }
 
-  // Raw string/Buffer fallback: single-pass analysis
+  // Raw string/Buffer fallback: streaming O(1) auxiliary-line-memory pass
   const raw = Buffer.isBuffer(indexOrRawText) ? indexOrRawText.toString('utf8') : String(indexOrRawText || '');
-  const lines = raw.split(/\r\n|\n|\r/);
+  const rawLen = raw.length;
   const counts = { cjk: 0, latin: 0, code: 0, digit: 0 };
   let activeFence = null;
   let fencedChars = 0;
   let totalCodeBlocks = 0;
   let totalTableRows = 0;
   let totalNumericTokens = 0;
+  let lineCount = 0;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = i === 0 && lines[i].startsWith('\uFEFF') ? lines[i].slice(1) : lines[i];
-    countCharClasses(line, counts);
-    if (activeFence) {
-      fencedChars += line.length;
-      const closeRe = activeFence.char === '`' ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/;
-      const m = line.match(closeRe);
-      if (m && m[1].length >= activeFence.len) activeFence = null;
+  let pos = 0;
+  let done = false;
+  while (!done) {
+    let lineEnd = pos;
+    while (lineEnd < rawLen) {
+      const ch = raw.charCodeAt(lineEnd);
+      if (ch === 0x0d || ch === 0x0a) break;
+      lineEnd++;
+    }
+    let nextPos = lineEnd;
+    if (lineEnd < rawLen) {
+      nextPos =
+        raw.charCodeAt(lineEnd) === 0x0d && lineEnd + 1 < rawLen && raw.charCodeAt(lineEnd + 1) === 0x0a
+          ? lineEnd + 2
+          : lineEnd + 1;
     } else {
-      const open = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-      if (open && (open[1][0] === '~' || !open[2].includes('`'))) {
-        activeFence = { char: open[1][0], len: open[1].length };
-        totalCodeBlocks++;
-        fencedChars += line.length;
-      } else {
-        if (isMarkdownTableDataRow(line)) totalTableRows++;
-        totalNumericTokens += countNumericTokensInLine(line);
+      done = true;
+    }
+
+    const matchStart = lineCount === 0 && pos < lineEnd && raw.charCodeAt(pos) === 0xfeff ? pos + 1 : pos;
+    const prevDigits = counts.digit;
+    const prevCode = counts.code;
+    countCharClasses(raw, counts, matchStart, lineEnd);
+    const lineLen = lineEnd - matchStart;
+
+    let lead = matchStart;
+    const maxLead = Math.min(lineEnd, matchStart + 3);
+    while (lead < maxLead && raw.charCodeAt(lead) === 0x20) lead++;
+    const firstCh = lead < lineEnd ? raw.charCodeAt(lead) : -1;
+
+    if (activeFence) {
+      fencedChars += lineLen;
+      if (firstCh === activeFence.charCode) {
+        const line = raw.slice(matchStart, lineEnd);
+        const m = line.match(activeFence.closeRe);
+        if (m && m[1].length >= activeFence.len) activeFence = null;
+      }
+    } else {
+      let opened = false;
+      if (firstCh === 0x60 || firstCh === 0x7e) {
+        const line = raw.slice(matchStart, lineEnd);
+        const open = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+        if (open && (open[1][0] === '~' || !open[2].includes('`'))) {
+          const fc = open[1][0];
+          activeFence = {
+            char: fc,
+            charCode: fc.charCodeAt(0),
+            len: open[1].length,
+            closeRe: fc === '`' ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/
+          };
+          totalCodeBlocks++;
+          fencedChars += lineLen;
+          opened = true;
+        }
+      }
+      if (!opened) {
+        let line = null;
+        if (counts.code > prevCode) {
+          const pipeIdx = raw.indexOf('|', matchStart);
+          if (pipeIdx !== -1 && pipeIdx < lineEnd) {
+            line = raw.slice(matchStart, lineEnd);
+            if (isMarkdownTableDataRow(line)) totalTableRows++;
+          }
+        }
+        if (counts.digit > prevDigits) {
+          if (line === null) line = raw.slice(matchStart, lineEnd);
+          totalNumericTokens += countNumericTokensInLine(line);
+        }
       }
     }
+
+    lineCount++;
+    pos = nextPos;
   }
 
   const totalChars = counts.cjk + counts.latin + counts.code + counts.digit;
@@ -864,7 +1118,7 @@ function analyzeDocumentProfile(indexOrRawText) {
   const latinRatio = totalChars > 0 ? Number(((counts.latin + counts.code + counts.digit) / totalChars).toFixed(4)) : 0;
   const codeRatio = totalChars > 0 ? Number(Math.min(1, fencedChars / totalChars).toFixed(4)) : 0;
   const tableNumericDensity = Number(
-    Math.min(1, (totalTableRows / Math.max(3, lines.length * 0.4)) * 0.5 + (totalNumericTokens / Math.max(5, lines.length * 2)) * 0.5).toFixed(4)
+    Math.min(1, (totalTableRows / Math.max(3, lineCount * 0.4)) * 0.5 + (totalNumericTokens / Math.max(5, lineCount * 2)) * 0.5).toFixed(4)
   );
   const dominantScript = cjkRatio >= 0.4 ? 'cjk' : cjkRatio <= 0.1 ? 'latin' : 'mixed';
   const recommendedModelProfile =
@@ -898,6 +1152,7 @@ module.exports = {
   getModelProfile,
   registerModelProfile,
   listModelProfiles,
+  resolveValidatedMultiplier,
   estimateTokensFromCounts,
   estimateTokens,
   estimateTextCostUsd,
